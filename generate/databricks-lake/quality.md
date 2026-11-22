@@ -8,7 +8,7 @@ Unknown fields and older formats are rejected. There is no migration or converte
 
 ## Literal SQL and native execution
 
-This solution generates native `databricks-labs-dqx==0.16.0` `sql_expression` rules
+This solution generates native `databricks-labs-dqx==0.17.2` `sql_expression` rules
 in the notebooks. The model's `expression` is passed byte-for-byte unchanged as
 `check.arguments.expression`: no COALESCE wrapper, parentheses, SQL parsing,
 function substitution, clock binding, optimization or dialect translation.
@@ -36,6 +36,10 @@ and comments, then binds real placeholders through
 `IDENTIFIER(:dm8_target)` and `IDENTIFIER(:dm8_ref_alias)` parameters. Table names
 are resolved from the model and safely quoted. Unknown aliases are binding errors.
 Only references actually used outside quotes/comments add job dependencies.
+Reference targets must be active model entities with generated Databricks tables
+in stage, core or curated. Raw, consumer and unmapped/root entities are rejected
+with an entity/alias binding error; raw tables are source-specific and cannot be
+selected unambiguously by entity ID.
 This is table binding, not a SQL parser or a SQL capability allow-list. Native
 physical SQL table names are not blocked and are subject to runtime permissions.
 
@@ -45,7 +49,11 @@ reports NO_DATA. An aggregate query must return exactly one row and exactly:
 - `checked_rows`: a nonnegative, non-NULL integer fitting BIGINT.
 - `measured_value`: a finite numeric value or NULL.
 
-The technical helper validates this result's shape, types and values, not its SQL.
+The notebook collects at most two result rows in one SQL action. It validates this
+collected result and recreates a DataFrame from exactly those values for DQX.
+The DQX action cannot re-execute the original query: measured value and status
+share the same result even for mutable sources or volatile SQL functions. The
+technical helper validates the collected shape, types and values, not SQL.
 `onEmpty: no_data` reports NO_DATA when `checked_rows = 0` and skips the DQX
 condition after result validation; `evaluate` executes the condition. Aggregate
 `failed_rows` stays NULL. Monitoring violations become results; observable
@@ -81,7 +89,13 @@ retain ALL_DONE and the attempt-specific committed-gate signal: technical failur
 failed all-invalid loads and failed reference loads skip monitoring evaluation;
 successful empty loads retain their normal monitoring behavior. Repairs cannot
 reuse an earlier attempt's signal. Cycle detection, schedules and ordinary job
-orchestration are unchanged. Quality jobs require classic compute.
+orchestration are unchanged. Reference load dependencies are added only when the
+referenced entity runs in the same load job. Cross-job references require a table
+that has already been provisioned and loaded successfully; external orchestration
+must establish the required order and freshness. Quality does not start another
+load job, add cross-job edges or inspect another job's latest load status. An
+existing older table can therefore be read after an unrelated load failure.
+Quality jobs require classic compute.
 
 ## Runtime and permission boundaries
 
@@ -112,4 +126,17 @@ removes old Quality manifests/YAMLs; keep the general solution manifest, job YAM
 and bundle. Deleted checks do not remove historical audit data or existing tables.
 
 Do not change MigrationFramework, migrate databases or reset live data for this
-cleanup. Never commit private workspace bindings or credentials.
+cleanup. Negative acceptance probes require a specific Spark SQL condition or the native
+invalid-expression skip of the exact rule. A per-copy nonce prevents accepting an
+unrelated result. Target, quarantine and metric table IDs/Delta versions must be
+unchanged; infrastructure, import and permission errors fail the test. The
+[aggregate snapshot test](../../tests/fixtures/quality/aggregate_snapshot_acceptance.py)
+executes the generated cell with an instrumented source and requires one source
+evaluation.
+
+Never commit private workspace bindings or credentials.
+
+When upgrading DQX, avoid combining an older cluster-scoped DQX installation with
+the new task-scoped pin: Databricks rejects duplicate package versions. Use clean
+classic compute or remove the old cluster library and restart in a coordinated
+change. Do not upgrade a cluster shared by jobs that still require the older pin.

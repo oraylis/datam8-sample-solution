@@ -6,9 +6,13 @@ and QualityHistoryProbe (9004, merge, Amount.history=SCD2) by copying the base
 fixture on a disposable solution. Keep the shared QualityProbe.py function.
 """
 
+from importlib.metadata import version
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
+dqx_version = version("databricks-labs-dqx")
+assert dqx_version == "0.17.2", dqx_version
 
 for key in ("catalog_name", "owner", "workspace_root"):
     dbutils.widgets.text(key, "")
@@ -94,4 +98,4 @@ for name, entity_id, expected in [
             "warnings_valid": True,
         }
     )
-dbutils.notebook.exit(json.dumps({"status": "PASSED", "results": results}))
+dbutils.notebook.exit(json.dumps({"status": "PASSED", "dqx_version": dqx_version, "results": results}))

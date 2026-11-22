@@ -23,7 +23,7 @@ There are no Quality manifests or rule YAML files. The shared
 `utils/QualityFramework.py` contains result validation and idempotent audit I/O.
 
 The shared quality schema has fixed SQL fields. This solution's payloads and
-templates resolve entity references and emit DQX 0.16.0 `sql_expression` rules
+templates resolve entity references and emit DQX 0.17.2 `sql_expression` rules
 without changing the model expressions. SQL syntax is checked only by the runtime. There is no DataM8 check-type catalogue or free
 native definition object. The [SQL fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
 uses combined required fields, list conditions, window uniqueness, warnings and
@@ -31,7 +31,10 @@ reference monitoring without Python implementations per check.
 
 References use model entity IDs and become bound query relations and load-task
 dependencies when their entities run in the same job. References outside that job
-must already exist. Extra packages belong in job/bundle configuration. Editing,
+must already be provisioned and successfully loaded; external orchestration must
+ensure their availability and freshness. Quality does not start other jobs or
+inspect cross-job load outcomes. References to raw, consumer or unmapped model
+entities are rejected because they have no matching modeled Databricks target table. Extra packages belong in job/bundle configuration. Editing,
 adding or removing rules takes effect after clean regeneration and deployment of
 notebooks, helpers and job resources together. Old rule formats are rejected;
 there is no converter or migration.

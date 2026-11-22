@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -199,7 +200,7 @@ class QualityNotebookTests(unittest.TestCase):
         monitor = next(t for t in tasks if t["task_key"] == "quality_monitor_9011")
         self.assertEqual(monitor["run_if"], "ALL_DONE")
         self.assertIn("{{tasks.", monitor["notebook_task"]["base_parameters"]["quality_upstream_result"])
-        self.assertEqual(monitor["libraries"], [{"pypi": {"package": "databricks-labs-dqx==0.16.0"}}])
+        self.assertEqual(monitor["libraries"], [{"pypi": {"package": "databricks-labs-dqx==0.17.2"}}])
         self.assertTrue(
             any(
                 "QualityReferenceProbe" in dependency["task_key"]
@@ -307,3 +308,116 @@ class QualityNotebookTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             code = (root / "output/databricks/notebooks/020-Core/dml/MasterData/Customer/QualityProbe.py").read_text()
             self.assertIn(repr(expression), code)
+
+    def test_aggregate_query_executes_once_and_dqx_uses_detached_values(self):
+        tree = ast.parse(self.notebook("quality"))
+        start = next(
+            i
+            for i, n in enumerate(tree.body)
+            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "rule"
+        )
+        end = next(
+            i
+            for i in range(start, len(tree.body))
+            if isinstance(tree.body[i], ast.Expr)
+            and isinstance(tree.body[i].value, ast.Call)
+            and isinstance(tree.body[i].value.func, ast.Attribute)
+            and tree.body[i].value.func.attr == "append"
+        )
+        actions = []
+        original = SimpleNamespace(schema="aggregate-schema")
+
+        def take(limit):
+            actions.append("source query")
+            return [{"checked_rows": 1, "measured_value": len(actions)}]
+
+        original.take = take
+
+        def detached(rows, schema):
+            self.assertEqual(schema, "aggregate-schema")
+            return SimpleNamespace(rows=rows)
+
+        def native(df, checks):
+            self.assertIsNot(df, original)
+            self.assertEqual(df.rows, [{"checked_rows": 1, "measured_value": 1}])
+            return SimpleNamespace(first=lambda: {"_errors": [], "_warnings": []})
+
+        metrics = []
+        namespace = {
+            "spark": SimpleNamespace(sql=lambda *a, **kw: original, createDataFrame=detached),
+            "quality_query_args": {},
+            "quality_context": {},
+            "monitoring_metrics": metrics,
+            "quality_engine": SimpleNamespace(apply_checks_by_metadata=native),
+            "quality_runtime": SimpleNamespace(
+                validate_aggregate_result=lambda schema, rows: rows[0],
+                metric=lambda rule, ctx, mode, count, failed, value, status: (value, status),
+            ),
+        }
+        exec(compile(ast.Module(body=tree.body[start : end + 1], type_ignores=[]), "aggregate", "exec"), namespace)
+        self.assertEqual(actions, ["source query"])
+        self.assertEqual(metrics, [(1, "PASSED")])
+
+    def test_reference_without_matching_databricks_table_is_rejected_with_alias(self):
+        for folder in ("040-Consumer", "raw"):
+            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary) / "solution"
+                shutil.copytree(self.root, root, ignore=shutil.ignore_patterns("output", "__pycache__"))
+                reference = root / "model/020-Core/MasterData/Customer/QualityReferenceProbe.json"
+                destination = root / "model" / folder / "QualityReferenceProbe.json"
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                reference.rename(destination)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "datam8",
+                        "generate",
+                        "databricks",
+                        "-s",
+                        str(root / "ORAYLISDatabricksSample.dm8s"),
+                        "--clean-output",
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("quality reference permitted (entityId 9012)", result.stdout + result.stderr)
+                self.assertIn("no supported Databricks target table", result.stdout + result.stderr)
+
+    def test_cross_job_reference_requires_preprovisioned_table_without_starting_jobs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "solution"
+            shutil.copytree(self.root, root, ignore=shutil.ignore_patterns("output", "__pycache__"))
+            path = root / "model/020-Core/MasterData/Customer/QualityReferenceProbe.json"
+            data = json.loads(path.read_text())
+            next(p for p in data["properties"] if p["property"] == "jobs")["value"] = "sales_weekly"
+            path.write_text(json.dumps(data))
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "datam8",
+                    "generate",
+                    "databricks",
+                    "-s",
+                    str(root / "ORAYLISDatabricksSample.dm8s"),
+                    "--clean-output",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            jobs = yaml.safe_load((root / "output/databricks/jobs/load_sales_daily.yml").read_text())["resources"][
+                "jobs"
+            ]
+            tasks = [t for job in jobs.values() for t in job["tasks"]]
+            monitor = next(t for t in tasks if t["task_key"] == "quality_monitor_9011")
+            self.assertEqual(monitor["depends_on"], [{"task_key": "core_masterdata_customer_qualitynativeprobe"}])
+            self.assertFalse(any("run_job_task" in t for t in tasks))
+            code = (
+                root / "output/databricks/notebooks/020-Core/quality/MasterData/Customer/QualityNativeProbe.py"
+            ).read_text()
+            self.assertIn("MasterData_Customer_QualityReferenceProbe", code)

@@ -5,11 +5,15 @@ The caller supplies an isolated catalog and uploaded workspace root. Only
 synthetic Delta tables are read or written. No live source connection is used.
 """
 
+from importlib.metadata import version
 import json
 import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+dqx_version = version("databricks-labs-dqx")
+assert dqx_version == "0.17.2", dqx_version
 
 for key in ("catalog_name", "owner", "workspace_root"):
     dbutils.widgets.text(key, "")
@@ -121,10 +125,22 @@ spark.createDataFrame([(99, 1.0, "valid@example.test", now)], schema).write.mode
 dbutils.notebook.run(dml, 180, dict(params, job_run_id="negative-test-setup"))
 metric_count = spark.table(f"{catalog}.quality.dqx_metrics").count()
 version = spark.sql(f"DESCRIBE HISTORY {target}").first().version
-for expression in ("NOT VALID SQL (", "missing_quality_column > 0", "1"):
-    expect_expression_failure(dbutils, dml, expression, dict(params, job_run_id="technical-error"))
+for expression, condition in [
+    ("NOT VALID SQL (", "PARSE_SYNTAX_ERROR"),
+    ("missing_quality_column > 0", "UNRESOLVED_COLUMN"),
+    ("1", "DATATYPE_MISMATCH"),
+]:
+    expect_expression_failure(
+        dbutils, spark, dml, expression, dict(params, job_run_id="technical-error"), expected_conditions=(condition,)
+    )
 expect_expression_failure(
-    dbutils, monitor, "NOT VALID SQL (", dict(params, job_run_id="technical-monitor"), assignment="monitoring_checks"
+    dbutils,
+    spark,
+    monitor,
+    "NOT VALID SQL (",
+    dict(params, job_run_id="technical-monitor"),
+    expected_conditions=("PARSE_SYNTAX_ERROR",),
+    assignment="monitoring_checks",
 )
 assert spark.table(f"{catalog}.quality.dqx_metrics").count() == metric_count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
@@ -193,6 +209,7 @@ dbutils.notebook.exit(
     json.dumps(
         {
             "status": "PASSED",
+            "dqx_version": dqx_version,
             "catalog": catalog,
             "runtime": os.environ.get("DATABRICKS_RUNTIME_VERSION"),
             "target": target,

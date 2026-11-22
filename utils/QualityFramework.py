@@ -28,23 +28,22 @@ def context(spark, target_table, spec, job_run_id="", attempt_id=""):
     }
 
 
-def validate_aggregate_result(df):
-    """Validate the fixed scalar-query schema and values without changing data."""
+def validate_aggregate_result(schema, rows):
+    """Validate already collected aggregate rows without executing another Spark action."""
     from pyspark.sql import types as T
 
-    if len(df.columns) != 2 or set(df.columns) != {"checked_rows", "measured_value"}:
+    if len(schema.names) != 2 or set(schema.names) != {"checked_rows", "measured_value"}:
         raise ValueError("Monitoring SQL must return exactly checked_rows and measured_value")
-    count_type = df.schema["checked_rows"].dataType
+    count_type = schema["checked_rows"].dataType
     if not (
         isinstance(count_type, (T.ByteType, T.ShortType, T.IntegerType, T.LongType))
         or isinstance(count_type, T.DecimalType)
         and count_type.scale == 0
     ):
         raise ValueError("checked_rows must have an integer data type")
-    measure_type = df.schema["measured_value"].dataType
+    measure_type = schema["measured_value"].dataType
     if not isinstance(measure_type, (T.NumericType, T.NullType)):
         raise ValueError("measured_value must be numeric or NULL")
-    rows = df.take(2)
     if len(rows) != 1:
         raise ValueError("Monitoring SQL must return exactly one row")
     row = rows[0]

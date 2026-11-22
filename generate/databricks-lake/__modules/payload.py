@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from datam8.generate import BasePayload, IPayload, register_payload
+from datam8.errors import Datam8ValidationError
 from datam8.model import Model
 from datam8.utils import start_logger
 from datam8.utils.cache import Cache
@@ -949,11 +950,23 @@ def _get_quality_specs(model: Model, cache: Cache) -> dict[int, dict]:
                 continue
             for alias in spec["used_references"]:
                 binding = wrapper.entity.quality.references[alias]
-                reference_locator, reference = next(
-                    (loc, item) for loc, item in model.modelEntities.items()
-                    if item.entity.id == binding.entityId and not item.is_deleted
+                reference_entry = next(
+                    ((loc, item) for loc, item in model.modelEntities.items()
+                     if item.entity.id == binding.entityId and not item.is_deleted),
+                    None,
                 )
-                reference_zone = resolver.zone_from_folder(reference_locator.folders[0])
+                reference_zone = (
+                    resolver.zone_from_folder(reference_entry[0].folders[0])
+                    if reference_entry and reference_entry[0].folders else None
+                )
+                if reference_zone is None or reference_zone.name not in MODELLED_ZONES:
+                    raise Datam8ValidationError(
+                        message=(f"Entity {wrapper.entity.id} quality reference {alias} (entityId {binding.entityId}) "
+                                 "has no supported Databricks target table; use an active stage/core/curated entity"),
+                        details={"entityId": wrapper.entity.id, "referenceAlias": alias,
+                                 "referenceEntityId": binding.entityId, "field": f"quality.references.{alias}"},
+                    )
+                reference_locator, reference = reference_entry
                 _, _, ref_product, ref_module = _resolve_product_module_context(resolver, reference_locator)
                 spec.setdefault("reference_tables", {})[alias] = repr(
                     "." + quoted(reference_zone.name) + "."

@@ -1,12 +1,16 @@
 # Databricks notebook source
 """Opt-in acceptance of generated SQL expressions, windows and entity references."""
 
+from importlib.metadata import version
 import json
 import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+
+dqx_version = version("databricks-labs-dqx")
+assert dqx_version == "0.17.2", dqx_version
 
 for key in ("catalog_name", "owner", "workspace_root"):
     dbutils.widgets.text(key, "")
@@ -114,9 +118,20 @@ assert all(m["status"] == "NO_DATA" for m in metrics(run_id + "-empty").values()
 spark.createDataFrame([(1, 1.0, "a@example.test", now)], schema).write.mode("overwrite").saveAsTable(input_table)
 count = spark.table(catalog + ".quality.dqx_metrics").count()
 version = spark.sql(f"DESCRIBE HISTORY {target}").first().version
-invalid = ["missing_column IS NOT NULL", "1", "NOT VALID SQL ("]
-for expression in invalid:
-    expect_expression_failure(dbutils, paths["dml"], expression, dict(params, job_run_id=run_id + "-invalid"))
+invalid = [
+    ("missing_column IS NOT NULL", "UNRESOLVED_COLUMN"),
+    ("1", "DATATYPE_MISMATCH"),
+    ("NOT VALID SQL (", "PARSE_SYNTAX_ERROR"),
+]
+for expression, condition in invalid:
+    expect_expression_failure(
+        dbutils,
+        spark,
+        paths["dml"],
+        expression,
+        dict(params, job_run_id=run_id + "-invalid"),
+        expected_conditions=(condition,),
+    )
 assert spark.table(catalog + ".quality.dqx_metrics").count() == count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
 
@@ -170,13 +185,15 @@ invalid_results = [
 ]
 for invalid_result in invalid_results:
     try:
-        quality.validate_aggregate_result(invalid_result)
+        quality.validate_aggregate_result(invalid_result.schema, invalid_result.take(2))
         raise AssertionError("Invalid aggregate result was accepted")
     except ValueError:
         pass
-assert quality.validate_aggregate_result(
-    spark.createDataFrame([(0, None)], "checked_rows LONG, measured_value DOUBLE")
-) == {"checked_rows": 0, "measured_value": None}
+empty_measurement = spark.createDataFrame([(0, None)], "checked_rows LONG, measured_value DOUBLE")
+assert quality.validate_aggregate_result(empty_measurement.schema, empty_measurement.take(2)) == {
+    "checked_rows": 0,
+    "measured_value": None,
+}
 assert spark.table(catalog + ".quality.dqx_metrics").count() == count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
 
@@ -184,6 +201,7 @@ dbutils.notebook.exit(
     json.dumps(
         {
             "status": "PASSED",
+            "dqx_version": dqx_version,
             "run_id": run_id,
             "checks": list(main),
             "sql_metadata": True,
