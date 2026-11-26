@@ -81,13 +81,18 @@ def bind_monitoring_sql(sql: str, references: dict) -> tuple[str, list[str]]:
 
 
 def native_check(rule: dict[str, Any]) -> dict[str, Any]:
-    arguments = {"expression": rule["expression"]}
-    if "description" in rule:
-        arguments["msg"] = rule["description"]
+    if "function" in rule:
+        function = rule["function"]
+        arguments = rule.get("arguments", {}).copy()
+    else:
+        function = "sql_expression"
+        arguments = {"expression": rule["expression"]}
+        if "description" in rule:
+            arguments["msg"] = rule["description"]
     return {
         "name": rule["id"],
         "criticality": "warn" if rule.get("severity", "error") == "warning" else "error",
-        "check": {"function": "sql_expression", "arguments": arguments},
+        "check": {"function": function, "arguments": arguments},
     }
 
 
@@ -129,7 +134,7 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
         "monitoring_aggregates": aggregates,
         "used_references": sorted(references),
     }
-    heading = ["| ID | Execution | Severity | Expression | On empty |", "| --- | --- | --- | --- | --- |"]
+    heading = ["| ID | Execution | Severity | Definition | On empty |", "| --- | --- | --- | --- | --- |"]
     for mode in ("enforcement", "monitoring", "all"):
         lines = heading + [
             "| "
@@ -139,7 +144,9 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
                     r["id"],
                     r["execution"],
                     r.get("severity", "error"),
-                    r["expression"],
+                    r["expression"]
+                    if "expression" in r
+                    else r["function"] + " " + json.dumps(r.get("arguments", {}), ensure_ascii=False),
                     r.get("onEmpty", "evaluate") if "sql" in r else "NO_DATA",
                 ]
             )

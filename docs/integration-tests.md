@@ -48,3 +48,13 @@ DDL, unchanged SQL expressions in inline DQX rules and window uniqueness, monito
 monitoring after a threshold failure and reference/dependency generation. The
 acceptance notebooks under `tests/fixtures/quality/` require an explicitly selected
 isolated catalog and classic cluster; they are not run by routine local tests.
+The [native fixture](../tests/fixtures/quality/QualityFunctionProbe.json) and
+[operator-run acceptance notebook](../tests/fixtures/quality/function_acceptance.py)
+cover mixed SQL/native enforcement, row/aggregate monitoring, simple/composite
+uniqueness, empty data, warnings, quarantine, the quality gate and idempotent
+metrics using DQX 0.17.2. Cloud execution is a separate operator step.
+In a disposable solution copy, put `QualityFunctionProbe.json` and its shared
+`QualityProbe.py` input function in `model/020-Core/MasterData/Customer`, generate
+Databricks, then upload the generated output, `utils` and acceptance fixtures
+together. Set `catalog_name`, `owner` and `workspace_root` on the acceptance
+notebook; use only the isolated `dm8_quality_test_*` catalog and classic compute.

@@ -14,7 +14,7 @@ dependencies = [
 Homepage = "https://github.com/oraylis/datam8-sample-solution"
 
 [tool.uv.sources]
-datam8 = { git = "https://github.com/oraylis/datam8-cli", rev = "c746093c366db90470e9b3c5c473eceb5e7a4ed4" }
+datam8 = { git = "https://github.com/oraylis/datam8-cli", rev = "ad5baa5a3514e6a11d74c60c36a2ea844632d5cc" }
 
 [tool.ruff]
 line-length = 120

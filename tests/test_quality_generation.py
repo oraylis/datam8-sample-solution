@@ -19,6 +19,60 @@ def entity(quality):
 
 
 class QualityGenerationTests(unittest.TestCase):
+    def test_native_arguments_are_opaque_json_and_no_defaults_are_added(self):
+        arguments = {
+            "boolean": False,
+            "number": 2.5,
+            "string": "  keep me  ",
+            "null": None,
+            "list": [True, 0, "text", {"nested": [None]}],
+        }
+        rule = {
+            "id": "native",
+            "execution": "enforcement",
+            "function": "future_function",
+            "arguments": arguments,
+            "description": "metadata only",
+            "severity": "warning",
+        }
+        original = copy.deepcopy(rule)
+        payload = native_check(rule)
+        self.assertEqual(
+            payload,
+            {"name": "native", "criticality": "warn", "check": {"function": "future_function", "arguments": arguments}},
+        )
+        self.assertIsNot(payload["check"]["arguments"], arguments)
+        self.assertEqual(rule, original)
+        del rule["arguments"]
+        self.assertEqual(native_check(rule)["check"]["arguments"], {})
+
+    def test_native_and_sql_checks_share_groups_hash_and_overview(self):
+        import ast
+
+        value = json.loads((ROOT / "tests/fixtures/quality/QualityFunctionProbe.json").read_text())["quality"]
+        before = copy.deepcopy(value)
+        spec = notebook_quality(entity(value), "core.Example")
+        for key, rules in [
+            ("enforcement_checks_literal", [r for r in value["checks"] if r["execution"] == "enforcement"]),
+            ("row_checks_literal", [r for r in value["checks"] if r["execution"] == "monitoring" and "sql" not in r]),
+        ]:
+            self.assertEqual(ast.literal_eval(spec[key]), [native_check(r) for r in rules])
+        self.assertEqual(len(spec["monitoring_aggregates"]), 1)
+        aggregate = next(r for r in value["checks"] if "sql" in r)
+        self.assertEqual(
+            ast.literal_eval(spec["monitoring_aggregates"][0]["checks_literal"]), [native_check(aggregate)]
+        )
+        self.assertIn("is_unique", spec["overview"])
+        self.assertIn('"columns": ["Id"]', spec["overview"])
+        self.assertIn("COALESCE", spec["overview"])
+        self.assertEqual(value, before)
+        value["checks"][1]["arguments"]["limit"] = 1
+        changed = notebook_quality(entity(value), "core.Example")
+        self.assertNotEqual(
+            ast.literal_eval(spec["config_literal"])["ruleSetHash"],
+            ast.literal_eval(changed["config_literal"])["ruleSetHash"],
+        )
+
     def test_expressions_are_byte_for_byte_unchanged(self):
         for expression in [
             "Amount >= 0",

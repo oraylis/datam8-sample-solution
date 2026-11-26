@@ -60,6 +60,8 @@ class QualityNotebookTests(unittest.TestCase):
         (path / "QualityReferenceProbe.json").write_text(json.dumps(reference))
         shutil.copy2(ROOT / "tests/fixtures/quality/QualityReferenceProbe.py", path / "QualityReferenceProbe.py")
         (path / "QualityNativeProbe.json").write_text(json.dumps(native))
+        functions = json.loads((ROOT / "tests/fixtures/quality/QualityFunctionProbe.json").read_text())
+        (path / "QualityFunctionProbe.json").write_text(json.dumps(functions))
         result = subprocess.run(
             [
                 sys.executable,
@@ -81,6 +83,36 @@ class QualityNotebookTests(unittest.TestCase):
 
     def notebook(self, phase, name="QualityProbe"):
         return (self.output / f"notebooks/020-Core/{phase}/MasterData/Customer/{name}.py").read_text()
+
+    def test_function_notebooks_use_identical_execution_and_literal_payloads(self):
+        sys.path.insert(0, str(ROOT / "generate/databricks-lake/__modules"))
+        from quality_payloads import native_check
+
+        fixture = json.loads((ROOT / "tests/fixtures/quality/QualityFunctionProbe.json").read_text())
+        for phase in ("dml", "quality"):
+            code = self.notebook(phase, "QualityFunctionProbe")
+            tree = ast.parse(code)
+            checks = [
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and any(
+                    isinstance(t, ast.Name) and t.id in ("enforcement_checks", "monitoring_checks")
+                    for t in node.targets
+                )
+            ]
+            expected = [
+                native_check(r)
+                for r in fixture["quality"]["checks"]
+                if r["execution"] == ("enforcement" if phase == "dml" else "monitoring")
+            ]
+            self.assertCountEqual([r for group in checks for r in group], expected)
+            self.assertIn("quality_engine.apply_checks_by_metadata", code)
+            self.assertIn("validate_row_preserving_checks", code)
+            self.assertIn("is_unique" if phase == "dml" else "is_valid_email", code)
+            check_notebook_markdown_cells(self.output)
+        self.assertFalse(list(self.output.rglob("*quality*.yaml")))
+        self.assertFalse((self.output / "quality").exists())
 
     def test_fixture_function_is_present_in_generated_notebooks(self):
         functions = list(
@@ -340,7 +372,7 @@ class QualityNotebookTests(unittest.TestCase):
         def native(df, checks):
             self.assertIsNot(df, original)
             self.assertEqual(df.rows, [{"checked_rows": 1, "measured_value": 1}])
-            return SimpleNamespace(first=lambda: {"_errors": [], "_warnings": []})
+            return SimpleNamespace(take=lambda limit: [{"_errors": [], "_warnings": []}])
 
         metrics = []
         namespace = {
@@ -351,6 +383,7 @@ class QualityNotebookTests(unittest.TestCase):
             "quality_engine": SimpleNamespace(apply_checks_by_metadata=native),
             "quality_runtime": SimpleNamespace(
                 validate_aggregate_result=lambda schema, rows: rows[0],
+                validate_row_preserving_checks=lambda checks: None,
                 metric=lambda rule, ctx, mode, count, failed, value, status: (value, status),
             ),
         }

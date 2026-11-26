@@ -64,12 +64,13 @@ monitoring_metrics = []
 
 # MAGIC %md
 # MAGIC ## Row monitoring on the complete target
-# MAGIC Expressions are passed unchanged to DQX. The model controls NULL handling.
+# MAGIC SQL expressions or native functions and arguments are passed unchanged to DQX.
 
 # COMMAND ----------
 
 monitoring_checks = {{ data.quality.row_checks_literal | safe }}
 quality_record_rules = [rule for rule in quality_rules["quality"]["checks"] if rule["execution"] == "monitoring" and "sql" not in rule]
+quality_runtime.validate_row_preserving_checks(monitoring_checks)
 monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, monitoring_checks)
 {% set quality_record_df = 'monitoring_checked_df' %}
 {% set quality_metrics = 'monitoring_metrics' %}
@@ -81,7 +82,7 @@ monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, m
 
 # MAGIC %md
 # MAGIC ## Aggregate monitoring query
-# MAGIC Only model table placeholders are bound. SQL and expressions are otherwise unchanged.
+# MAGIC Only model table placeholders are bound. SQL and check definitions are otherwise unchanged.
 
 # COMMAND ----------
 
@@ -99,8 +100,12 @@ monitoring_input_df = spark.createDataFrame(monitoring_rows, schema=monitoring_s
 if monitoring_value["checked_rows"] == 0 and rule.get("onEmpty", "evaluate") == "no_data":
     monitoring_status = "NO_DATA"
 else:
+    quality_runtime.validate_row_preserving_checks(monitoring_checks)
     monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_input_df, monitoring_checks)
-    monitoring_result = monitoring_checked_df.first()
+    monitoring_results = monitoring_checked_df.take(2)
+    if len(monitoring_results) != 1:
+        raise ValueError("DQX must preserve the single aggregate result row")
+    monitoring_result = monitoring_results[0]
     monitoring_failures = (monitoring_result["_errors"] or []) + (monitoring_result["_warnings"] or [])
     if any(failure["skipped"] for failure in monitoring_failures):
         raise ValueError("DQX skipped a monitoring check; refusing a partial evaluation")

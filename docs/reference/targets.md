@@ -22,10 +22,13 @@ the notebooks, alongside calls, valid/invalid split, metrics and the gate decisi
 There are no Quality manifests or rule YAML files. The shared
 `utils/QualityFramework.py` contains result validation and idempotent audit I/O.
 
-The shared quality schema has fixed SQL fields. This solution's payloads and
-templates resolve entity references and emit DQX 0.17.2 `sql_expression` rules
-without changing the model expressions. SQL syntax is checked only by the runtime. There is no DataM8 check-type catalogue or free
-native definition object. The [SQL fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
+The shared quality schema supports either a SQL `expression` or a native
+`function` with optional JSON `arguments`. This solution's payloads and
+templates resolve entity references and emit DQX 0.17.2 metadata without changing
+expressions, native names or arguments. DQX validates functions and arguments at
+runtime. There is no DataM8 check-type catalogue. The
+[function fixture](../../tests/fixtures/quality/QualityFunctionProbe.json) combines
+both variants; the [SQL fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
 uses combined required fields, list conditions, window uniqueness, warnings and
 reference monitoring without Python implementations per check.
 

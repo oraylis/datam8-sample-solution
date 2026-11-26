@@ -1,0 +1,165 @@
+{
+  "id": 9013,
+  "name": "QualityFunctionProbe",
+  "attributes": [
+    {
+      "ordinalNumber": 1,
+      "name": "Id",
+      "attributeType": "ID",
+      "dataType": {
+        "type": "int",
+        "nullable": true
+      },
+      "isBusinessKey": true,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 2,
+      "name": "Amount",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "double",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 3,
+      "name": "Email",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "string",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 4,
+      "name": "Updated",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "datetime",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "sources": [],
+  "relationships": [],
+  "transformations": [
+    {
+      "stepNo": 1,
+      "name": "quality_probe_input",
+      "kind": "function",
+      "function": {
+        "source": "QualityProbe.py"
+      }
+    }
+  ],
+  "properties": [
+    {
+      "property": "jobs",
+      "value": "sales_daily"
+    },
+    {
+      "property": "write_mode",
+      "value": "overwrite"
+    }
+  ],
+  "quality": {
+    "maxFailureRatePct": 50,
+    "checks": [
+      {
+        "id": "id_required",
+        "execution": "enforcement",
+        "function": "is_not_null",
+        "arguments": {
+          "column": "Id"
+        }
+      },
+      {
+        "id": "amount_positive",
+        "execution": "enforcement",
+        "function": "is_not_less_than",
+        "arguments": {
+          "column": "Amount",
+          "limit": 0,
+          "allow_nulls": false
+        }
+      },
+      {
+        "id": "unique_id",
+        "execution": "enforcement",
+        "function": "is_unique",
+        "arguments": {
+          "columns": [
+            "Id"
+          ],
+          "nulls_distinct": true
+        }
+      },
+      {
+        "id": "unique_composite",
+        "execution": "enforcement",
+        "function": "is_unique",
+        "arguments": {
+          "columns": [
+            "Id",
+            "Email"
+          ],
+          "nulls_distinct": true
+        }
+      },
+      {
+        "id": "email_warning",
+        "execution": "enforcement",
+        "severity": "warning",
+        "description": "Metadata only, no native msg argument",
+        "function": "is_valid_email",
+        "arguments": {
+          "column": "Email"
+        }
+      },
+      {
+        "id": "sql_amount",
+        "execution": "enforcement",
+        "expression": "COALESCE(Amount <= 100, FALSE)"
+      },
+      {
+        "id": "email_valid",
+        "execution": "monitoring",
+        "severity": "warning",
+        "function": "is_valid_email",
+        "arguments": {
+          "column": "Email"
+        }
+      },
+      {
+        "id": "amount_range",
+        "execution": "monitoring",
+        "function": "is_in_range",
+        "arguments": {
+          "column": "Amount",
+          "min_limit": 0,
+          "max_limit": 100,
+          "allow_nulls": false
+        }
+      },
+      {
+        "id": "email_completeness",
+        "execution": "monitoring",
+        "sql": "SELECT COUNT(*) AS checked_rows, COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target}",
+        "function": "is_not_less_than",
+        "arguments": {
+          "column": "measured_value",
+          "limit": 0.95,
+          "allow_nulls": false
+        },
+        "onEmpty": "no_data"
+      }
+    ]
+  }
+}

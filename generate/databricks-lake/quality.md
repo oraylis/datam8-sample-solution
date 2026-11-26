@@ -1,15 +1,18 @@
-# SQL Quality Runtime Reference
+# Quality Runtime Reference
 
-The shared DataM8 schema is a fixed SQL contract: `id`, `execution`, `expression`,
+The shared DataM8 schema requires `id`, `execution` and exactly one of
+`expression` or `function`. Native checks optionally contain an `arguments` JSON
+object with arbitrary nested values; omitted arguments execute as `{}`. Shared fields are
 optional `severity` (default `error`), `description`, monitoring-only `sql` and
 `onEmpty` (`evaluate` by default, only with `sql`). `quality.maxFailureRatePct`
 controls the entity gate; `quality.references` binds aliases to active entity IDs.
 Unknown fields and older formats are rejected. There is no migration or converter.
 
-## Literal SQL and native execution
+## Literal SQL and native functions
 
-This solution generates native `databricks-labs-dqx==0.17.2` `sql_expression` rules
-in the notebooks. The model's `expression` is passed byte-for-byte unchanged as
+This solution uses `databricks-labs-dqx==0.17.2` for both definitions through the
+same `apply_checks_by_metadata()` call in the existing notebooks. SQL checks
+generate `sql_expression` rules. The model's `expression` is passed byte-for-byte unchanged as
 `check.arguments.expression`: no COALESCE wrapper, parentheses, SQL parsing,
 function substitution, clock binding, optimization or dialect translation.
 `CURRENT_TIMESTAMP` and `TIMESTAMPDIFF` retain their native Databricks semantics.
@@ -17,8 +20,50 @@ Use the SQL dialect supported by the selected runtime. Model, CLI and frontend
 validate the structure, not SQL syntax, resolution or Boolean types.
 
 The DQX rule `name` is the DataM8 check ID. Severity selects native `error` or
-`warn`; a description supplies `msg`. Without a description, DQX generates its own
-message. There is no custom check-ID metadata or catalogue of check types.
+`warn`; a SQL check's description supplies `msg`. Native descriptions remain
+DataM8 metadata and are never inserted into function arguments. DQX generates its own
+message when appropriate. Native function names and arguments pass unchanged,
+without extra defaults, SQL conversion or function-specific validation. Unknown
+functions and invalid arguments fail technically in DQX at runtime. There is no
+custom check-ID metadata or catalogue of check types. Native DQX functions are
+platform-specific and are not automatically transferable to Microsoft Fabric;
+the Fabric generator is unchanged.
+
+### Model examples
+
+SQL remains valid without migration:
+
+```json
+{"id":"amount_positive","execution":"enforcement","expression":"COALESCE(Amount >= 0, FALSE)"}
+```
+
+Native required-field, range, uniqueness and aggregate-completeness examples:
+
+```json
+[
+  {"id":"id_required","execution":"enforcement","function":"is_not_null","arguments":{"column":"Id"}},
+  {"id":"amount_range","execution":"monitoring","function":"is_in_range","arguments":{"column":"Amount","min_limit":0,"max_limit":100,"allow_nulls":false}},
+  {"id":"customer_unique","execution":"enforcement","function":"is_unique","arguments":{"columns":["CustomerId"],"nulls_distinct":true}},
+  {"id":"email_completeness","execution":"monitoring","sql":"SELECT COUNT(*) AS checked_rows, COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target}","function":"is_not_less_than","arguments":{"column":"measured_value","limit":0.95,"allow_nulls":false},"onEmpty":"no_data"}
+]
+```
+
+The complete [mixed function fixture](../../tests/fixtures/quality/QualityFunctionProbe.json)
+uses the same grouping, SQL bindings, audit tables, metrics and quality gate.
+For example, its generated DML contains:
+
+```python
+enforcement_checks = [
+    {'name': 'id_required', 'criticality': 'error', 'check': {'function': 'is_not_null', 'arguments': {'column': 'Id'}}},
+    # Other SQL and native rules share this list.
+]
+quality_checked_df = quality_engine.apply_checks_by_metadata(input_df, enforcement_checks)
+```
+
+Its monitoring notebook uses `is_valid_email` and `is_in_range` on the committed
+target and `is_not_less_than` on the materialized `measured_value`, all through
+the same metadata API. The [payload implementation](__modules/quality_payloads.py)
+has one shared `native_check()` for all three groups.
 
 NULL handling belongs to the model and the native engine. To fail a nullable
 comparison explicitly, use `COALESCE(Amount >= 0, FALSE)`. For freshness with a
@@ -71,7 +116,19 @@ Enforcement runs on the full prepared input before splitting or SCD/merge stagin
 For example, `Id IS NULL OR COUNT(*) OVER (PARTITION BY Id) = 1` marks every
 non-NULL duplicate and preserves unique rows and all row copies. NULL guards,
 composite keys and filtered conditional SUM windows belong to the expression.
-The generator does not deduplicate or filter rule inputs.
+The generator does not deduplicate or filter rule inputs. Native `is_unique`
+uses DQX's window-based dataset implementation and flags every member of a
+duplicate group, including identical copies. Simple and composite keys retain
+the original row-to-result association.
+
+Before execution, the runtime asks DQX to deserialize checks and requires its own
+row-preservation guarantee: row rules qualify directly; dataset rules must carry
+DQX's `row_preserving` marker. DQX 0.17.2 marks `is_unique` accordingly. Unmarked
+dataset functions (for example `compare_datasets`) fail technically before
+quarantine, target or metrics writes. No DataM8 function allowlist is used. The
+same boundary protects row-monitoring counts and single-row aggregate results.
+An aggregate DQX result must still contain exactly one row. This relies on DQX's
+contract; custom functions that falsely claim row preservation are unsupported.
 
 Error rows enter quarantine; warnings remain in the valid stream. Empty and
 all-invalid outputs preserve existing targets. The gate counts each erroneous
@@ -135,6 +192,11 @@ executes the generated cell with an instrumented source and requires one source
 evaluation.
 
 Never commit private workspace bindings or credentials.
+
+For native functions, stage `QualityFunctionProbe.json` beside the other fixture
+entities and run [function acceptance](../../tests/fixtures/quality/function_acceptance.py).
+It supplements the existing SQL acceptance; neither replaces the other. Cloud
+execution is performed separately by the operator, not by routine local checks.
 
 When upgrading DQX, avoid combining an older cluster-scoped DQX installation with
 the new task-scoped pin: Databricks rejects duplicate package versions. Use clean

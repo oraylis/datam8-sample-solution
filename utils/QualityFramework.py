@@ -61,6 +61,21 @@ def validate_target_columns(schema):
         raise ValueError("Target uses reserved quality audit column names")
 
 
+def validate_row_preserving_checks(checks):
+    """Require DQX's own row-preservation contract before routing/counting rows.
+
+    Resolution and argument validation belong to DQX at runtime. No function
+    catalogue is maintained here. Unmarked dataset checks cannot safely be
+    used with DataM8's row counts or quarantine routing.
+    """
+    from databricks.labs.dqx.checks_serializer import deserialize_checks
+    from databricks.labs.dqx.rule import DQRowRule, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE
+
+    for rule in deserialize_checks(checks):
+        if not isinstance(rule, DQRowRule) and not getattr(rule.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
+            raise ValueError("DQX check does not guarantee input row preservation: " + rule.name)
+
+
 def quote(name):
     return "`" + name.replace("`", "``") + "`"
 

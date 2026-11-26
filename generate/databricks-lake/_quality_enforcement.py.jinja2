@@ -15,6 +15,7 @@ quality_total_rows = 0
 quality_error_rows = 0
 if enforcement_checks:
     quality_runtime.validate_target_columns({{ quality_input }}.schema)
+    quality_runtime.validate_row_preserving_checks(enforcement_checks)
     quality_checked_df = quality_engine.apply_checks_by_metadata({{ quality_input }}, enforcement_checks).persist()
     try:
 {% set quality_record_df = 'quality_checked_df' %}
