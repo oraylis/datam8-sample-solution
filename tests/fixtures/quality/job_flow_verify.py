@@ -15,7 +15,6 @@ for scenario, enforcement, monitoring in [
     ("technical", 0, 0),
     ("empty", 4, 2),
     ("all_invalid", 4, 0),
-    ("reference", 4, 0),
 ]:
     rows = (
         spark.table(catalog + ".quality.dqx_metrics")

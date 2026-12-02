@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from datam8.generate import BasePayload, IPayload, register_payload
-from datam8.errors import Datam8ValidationError
 from datam8.model import Model
 from datam8.utils import start_logger
 from datam8.utils.cache import Cache
@@ -30,7 +29,7 @@ from metadata_utils import (
     merge_table_tags,
 )
 from jobs_helpers import JobsPlanner
-from quality_payloads import notebook_quality, quality_ddl, quoted
+from quality_payloads import notebook_quality, quality_ddl
 from payload_helpers import (
     _build_raw_table_tag_inputs,
     _build_scd2_tracking_columns,
@@ -755,42 +754,12 @@ def _get_jobs_plan(model: Model, cache: Cache) -> dict[str, Any]:
                             "depends_on": [task["task_key"]],
                             "job_cluster_key": task.get("job_cluster_key"),
                             "quality": True,
-                            **({"quality_references": {
-                                alias: entity.quality.references[alias].model_dump() for alias in spec["used_references"]
-                            }} if spec["used_references"] else {}),
                             "quality_upstream_task": task["task_key"] if has_enforcement else None,
                             "run_if": "ALL_DONE" if has_enforcement else None,
                         }
                     )
                     job["complete_dependencies"].append(key)
             job["entity_tasks"].extend(monitoring)
-            entity_tasks = {
-                t["entity_id"]: t["task_key"] for t in job["entity_tasks"] if t.get("entity_id") is not None
-            }
-            for task in job["entity_tasks"]:
-                for reference in task.get("quality_references", {}).values():
-                    dependency = entity_tasks.get(reference.get("entityId"))
-                    if dependency and dependency != task["task_key"] and dependency not in task["depends_on"]:
-                        task["depends_on"].append(dependency)
-                    if dependency and dependency not in (task["task_key"], task.get("quality_upstream_task")):
-                        task.setdefault("quality_reference_tasks", []).append(dependency)
-            # Reference bindings must never produce an unschedulable job graph.
-            graph = {t["task_key"]: t.get("depends_on", []) for t in job["entity_tasks"]}
-            visited, active = set(), set()
-
-            def visit(key):
-                if key in active:
-                    raise ValueError(f"Quality references introduce a job dependency cycle at {key}")
-                if key in visited:
-                    return
-                active.add(key)
-                for dependency in graph.get(key, []):
-                    visit(dependency)
-                active.remove(key)
-                visited.add(key)
-
-            for key in graph:
-                visit(key)
         cache.set(cache_key, plan)
         return plan
 
@@ -931,7 +900,7 @@ def generation_manifest(model: Model, cache: Cache) -> Sequence[IPayload]:
 
 
 def _get_quality_specs(model: Model, cache: Cache) -> dict[int, dict]:
-    """Prepare inline rules and resolve model table bindings once per generation."""
+    """Prepare inline rules for each supported target once per generation."""
     key = ("databricks_quality_specs",)
     try:
         return cache.get(key)
@@ -948,30 +917,6 @@ def _get_quality_specs(model: Model, cache: Cache) -> dict[int, dict]:
             spec = notebook_quality(wrapper.entity, f"{zone.name}.{product}_{module}_{wrapper.entity.name}")
             if not spec:
                 continue
-            for alias in spec["used_references"]:
-                binding = wrapper.entity.quality.references[alias]
-                reference_entry = next(
-                    ((loc, item) for loc, item in model.modelEntities.items()
-                     if item.entity.id == binding.entityId and not item.is_deleted),
-                    None,
-                )
-                reference_zone = (
-                    resolver.zone_from_folder(reference_entry[0].folders[0])
-                    if reference_entry and reference_entry[0].folders else None
-                )
-                if reference_zone is None or reference_zone.name not in MODELLED_ZONES:
-                    raise Datam8ValidationError(
-                        message=(f"Entity {wrapper.entity.id} quality reference {alias} (entityId {binding.entityId}) "
-                                 "has no supported Databricks target table; use an active stage/core/curated entity"),
-                        details={"entityId": wrapper.entity.id, "referenceAlias": alias,
-                                 "referenceEntityId": binding.entityId, "field": f"quality.references.{alias}"},
-                    )
-                reference_locator, reference = reference_entry
-                _, _, ref_product, ref_module = _resolve_product_module_context(resolver, reference_locator)
-                spec.setdefault("reference_tables", {})[alias] = repr(
-                    "." + quoted(reference_zone.name) + "."
-                    + quoted(f"{ref_product}_{ref_module}_{reference.entity.name}")
-                )
             specs[wrapper.entity.id] = spec
         cache.set(key, specs)
         return specs

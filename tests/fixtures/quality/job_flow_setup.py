@@ -9,8 +9,6 @@ for key in ("catalog_name", "owner", "workspace_root", "scenario"):
 catalog = dbutils.widgets.get("catalog_name")
 assert catalog.startswith("dm8_quality_test_")
 scenario = dbutils.widgets.get("scenario")
-if scenario == "reference_failure":
-    raise RuntimeError("Intentional technical reference-load failure for dependency acceptance")
 if scenario == "repair_technical":
     # A new attempt fails before quality evaluation; an earlier gate signal must not authorize monitoring.
     spark.createDataFrame([(2,)], "Id INT").write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
@@ -24,7 +22,6 @@ rows = {
     "technical": [],
     "empty": [],
     "all_invalid": [(1, 10.0, "a", now), (1, 20.0, "b", now)],
-    "reference": [(2, 5.0, "c", now)],
 }[scenario]
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.acceptance")
 spark.createDataFrame(rows, schema).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(
@@ -35,12 +32,6 @@ if scenario == "gate":
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.core")
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.quality")
     root = Path(dbutils.widgets.get("workspace_root"))
-    for phase in ("ddl", "dml"):
-        dbutils.notebook.run(
-            str(root / f"output/databricks/notebooks/020-Core/{phase}/MasterData/Customer/QualityReferenceProbe"),
-            180,
-            {"catalog_name": catalog, "owner": dbutils.widgets.get("owner")},
-        )
     dbutils.notebook.run(
         str(root / "output/databricks/notebooks/020-Core/ddl/MasterData/Customer/QualityNativeProbe"),
         180,

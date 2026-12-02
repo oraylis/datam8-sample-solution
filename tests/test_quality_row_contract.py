@@ -24,7 +24,7 @@ class RowContractTests(unittest.TestCase):
 
         dataset = SimpleNamespace(name="dataset", check_func=dataset_function)
         serializer = ModuleType("databricks.labs.dqx.checks_serializer")
-        serializer.deserialize_checks = Mock(return_value=[RowRule(), dataset])
+        serializer.deserialize_checks = Mock(return_value=[dataset])
         rule = ModuleType("databricks.labs.dqx.rule")
         rule.DQRowRule = RowRule
         rule.CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE = "dqx_row_preserving"
@@ -32,6 +32,10 @@ class RowContractTests(unittest.TestCase):
         with patch.dict(sys.modules, {serializer.__name__: serializer, rule.__name__: rule}):
             with self.assertRaisesRegex(ValueError, "does not guarantee input row preservation: dataset"):
                 runtime.validate_row_preserving_checks(checks)
+            serializer.deserialize_checks.return_value = [dataset, dataset]
+            with self.assertRaisesRegex(ValueError, "exactly one rule"):
+                runtime.validate_row_preserving_checks(checks)
+            serializer.deserialize_checks.return_value = [dataset]
             dataset_function.dqx_row_preserving = True
             runtime.validate_row_preserving_checks(checks)
             serializer.deserialize_checks.assert_called_with(checks)

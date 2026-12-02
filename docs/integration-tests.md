@@ -45,7 +45,7 @@ own authorized acceptance; local checks do not establish those results.
 
 The quality fixtures exercise generated notebook phases, nullable quarantine
 DDL, unchanged SQL expressions in inline DQX rules and window uniqueness, monitoring-only load isolation, guarded
-monitoring after a threshold failure and reference/dependency generation. The
+monitoring after a threshold failure and safe target binding. The
 acceptance notebooks under `tests/fixtures/quality/` require an explicitly selected
 isolated catalog and classic cluster; they are not run by routine local tests.
 The [native fixture](../tests/fixtures/quality/QualityFunctionProbe.json) and
@@ -58,3 +58,9 @@ In a disposable solution copy, put `QualityFunctionProbe.json` and its shared
 Databricks, then upload the generated output, `utils` and acceptance fixtures
 together. Set `catalog_name`, `owner` and `workspace_root` on the acceptance
 notebook; use only the isolated `dm8_quality_test_*` catalog and classic compute.
+
+Add [QualityActionProbe.json](../tests/fixtures/quality/QualityActionProbe.json)
+to the same disposable solution and regenerate for the
+[routing acceptance notebook](../tests/fixtures/quality/routing_acceptance.py).
+It exercises all four actions, overlapping violations, info metrics and
+the distinction between a pre-write fail action and a post-write gate failure.

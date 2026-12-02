@@ -9,11 +9,24 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 
 
 class QualityThresholdExceeded(RuntimeError):
     pass
+
+
+class QualityViolationFailed(RuntimeError):
+    pass
+
+
+ACTION_PRIORITY = {"keep": 1, "drop": 2, "quarantine": 3, "fail": 4}
+
+
+def violation_priority(rule):
+    default = "quarantine" if rule.get("severity", "error") == "error" else "keep"
+    return ACTION_PRIORITY[rule.get("onViolation", default)]
 
 
 def context(spark, target_table, spec, job_run_id="", attempt_id=""):
@@ -71,7 +84,10 @@ def validate_row_preserving_checks(checks):
     from databricks.labs.dqx.checks_serializer import deserialize_checks
     from databricks.labs.dqx.rule import DQRowRule, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE
 
-    for rule in deserialize_checks(checks):
+    rules = deserialize_checks(checks)
+    if Counter(rule.name for rule in rules) != Counter(check["name"] for check in checks):
+        raise ValueError("DQX must resolve each DataM8 check ID to exactly one rule with the same name")
+    for rule in rules:
         if not isinstance(rule, DQRowRule) and not getattr(rule.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
             raise ValueError("DQX check does not guarantee input row preservation: " + rule.name)
 
@@ -99,10 +115,10 @@ def metric(rule, ctx, execution, total, failed, measured, status):
     }
 
 
-def write_quarantine(invalid, error_count, ctx):
+def write_quarantine(invalid, quarantine_count, ctx):
     from pyspark.sql import functions as F
 
-    if invalid is None or not error_count:
+    if invalid is None or not quarantine_count:
         return
     audit = F.to_json(
         F.struct(

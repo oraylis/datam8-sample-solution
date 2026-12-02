@@ -19,32 +19,44 @@ def entity(quality):
 
 
 class QualityGenerationTests(unittest.TestCase):
-    def test_native_arguments_are_opaque_json_and_no_defaults_are_added(self):
-        arguments = {
-            "boolean": False,
-            "number": 2.5,
-            "string": "  keep me  ",
-            "null": None,
-            "list": [True, 0, "text", {"nested": [None]}],
+    def test_native_rule_metadata_is_preserved_and_info_uses_warning_channel(self):
+        value = {
+            "filter": "Id > 1",
+            "message_expr": "'custom'",
+            "user_metadata": {"nested": [None, False, 2.5]},
+            "check": {
+                "function": "future_function",
+                "for_each_column": ["Id"],
+                "arguments": {"opaque": [None, True, 0, " keep "]},
+            },
         }
-        rule = {
-            "id": "native",
-            "execution": "enforcement",
-            "function": "future_function",
-            "arguments": arguments,
-            "description": "metadata only",
-            "severity": "warning",
-        }
+        definition = {"type": "native", "format": "json", "value": value}
+        rule = {"id": "native", "execution": "enforcement", "severity": "info", "definition": definition}
         original = copy.deepcopy(rule)
-        payload = native_check(rule)
-        self.assertEqual(
-            payload,
-            {"name": "native", "criticality": "warn", "check": {"function": "future_function", "arguments": arguments}},
-        )
-        self.assertIsNot(payload["check"]["arguments"], arguments)
+        self.assertEqual(native_check(rule), {**value, "name": "native", "criticality": "warn"})
         self.assertEqual(rule, original)
-        del rule["arguments"]
-        self.assertEqual(native_check(rule)["check"]["arguments"], {})
+        for changes in [
+            {"name": "different"},
+            {"criticality": "error"},
+            {"check": {"function": "future_function", "for_each_column": ["Id", "Other"]}},
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                native_check({**rule, "definition": {**definition, "value": {**value, **changes}}})
+
+    def test_unsupported_active_native_formats_fail_with_check_context(self):
+        for format_, value in [("yaml", "name: example"), ("text", "raw"), ("json", [])]:
+            rule = {
+                "id": "bad",
+                "execution": "monitoring",
+                "definition": {"type": "native", "format": format_, "value": value},
+            }
+            with (
+                self.subTest(format=format_),
+                self.assertRaisesRegex(Datam8ValidationError, "Entity 77 quality check bad"),
+            ):
+                notebook_quality(entity({"checks": [rule]}), "core.Example")
+            rule["enabled"] = False
+            self.assertIsNone(notebook_quality(entity({"checks": [rule]}), "core.Example"))
 
     def test_native_and_sql_checks_share_groups_hash_and_overview(self):
         import ast
@@ -54,19 +66,18 @@ class QualityGenerationTests(unittest.TestCase):
         spec = notebook_quality(entity(value), "core.Example")
         for key, rules in [
             ("enforcement_checks_literal", [r for r in value["checks"] if r["execution"] == "enforcement"]),
-            ("row_checks_literal", [r for r in value["checks"] if r["execution"] == "monitoring" and "sql" not in r]),
+            ("row_checks_literal", [r for r in value["checks"] if r["execution"] == "monitoring" and "input" not in r]),
         ]:
             self.assertEqual(ast.literal_eval(spec[key]), [native_check(r) for r in rules])
         self.assertEqual(len(spec["monitoring_aggregates"]), 1)
-        aggregate = next(r for r in value["checks"] if "sql" in r)
+        aggregate = next(r for r in value["checks"] if "input" in r)
         self.assertEqual(
             ast.literal_eval(spec["monitoring_aggregates"][0]["checks_literal"]), [native_check(aggregate)]
         )
-        self.assertIn("is_unique", spec["overview"])
-        self.assertIn('"columns": ["Id"]', spec["overview"])
-        self.assertIn("COALESCE", spec["overview"])
+        self.assertIn("json", spec["overview_enforcement"])
+        self.assertIn("sql", spec["overview_enforcement"])
         self.assertEqual(value, before)
-        value["checks"][1]["arguments"]["limit"] = 1
+        value["checks"][1]["description"] = "Change the full configuration hash"
         changed = notebook_quality(entity(value), "core.Example")
         self.assertNotEqual(
             ast.literal_eval(spec["config_literal"])["ruleSetHash"],
@@ -87,7 +98,9 @@ class QualityGenerationTests(unittest.TestCase):
             "",  # Core validates nonblank fields, not native_check.
         ]:
             with self.subTest(expression=expression):
-                native = native_check({"id": "check", "execution": "enforcement", "expression": expression})
+                native = native_check(
+                    {"id": "check", "execution": "enforcement", "definition": {"type": "sql", "expression": expression}}
+                )
                 self.assertEqual(
                     native,
                     {
@@ -102,7 +115,7 @@ class QualityGenerationTests(unittest.TestCase):
             "id": "warn",
             "execution": "monitoring",
             "severity": "warning",
-            "expression": "1 = 1",
+            "definition": {"type": "sql", "expression": "1 = 1"},
             "description": "Explain failure",
         }
         native = native_check(rule)
@@ -118,7 +131,8 @@ class QualityGenerationTests(unittest.TestCase):
         self.assertEqual(len(spec["monitoring_aggregates"]), 3)
         native = eval(spec["enforcement_checks_literal"], {"__builtins__": {}})
         self.assertEqual(
-            [r["expression"] for r in value["checks"][:3]], [r["check"]["arguments"]["expression"] for r in native]
+            [r["definition"]["expression"] for r in value["checks"][:3]],
+            [r["check"]["arguments"]["expression"] for r in native],
         )
         self.assertEqual(value, before)
         for removed in ["compiled", "files", "expression_groups", "monitoring_groups"]:
@@ -126,25 +140,10 @@ class QualityGenerationTests(unittest.TestCase):
         self.assertIsNone(notebook_quality(SimpleNamespace(quality=None), "core.X"))
         self.assertIsNone(notebook_quality(entity({"checks": []}), "core.X"))
 
-    def test_query_binding_preserves_all_other_sql(self):
-        sql = (
-            "WITH x AS (SELECT * FROM {references.allowed})\n"
-            'SELECT TIMESTAMPDIFF(MICROSECOND, MAX("Updated"), CURRENT_TIMESTAMP) '
-            "FROM {target} t LEFT JOIN x ON t.Id=x.Id"
-        )
-        bound, refs = bind_monitoring_sql(sql, {"allowed": {"entityId": 1}})
-        self.assertEqual(
-            bound,
-            sql.replace("{references.allowed}", "IDENTIFIER(:dm8_ref_allowed)").replace(
-                "{target}", "IDENTIFIER(:dm8_target)"
-            ),
-        )
-        self.assertEqual(refs, ["allowed"])
-        self.assertEqual(bind_monitoring_sql("NOT VALID SQL (", {}), ("NOT VALID SQL (", []))
-        self.assertEqual(
-            bind_monitoring_sql("SELECT * FROM physical.table; nonsense", {})[0],
-            "SELECT * FROM physical.table; nonsense",
-        )
+    def test_query_binding_preserves_literal_relations_and_other_sql(self):
+        sql = "SELECT * FROM {target} t JOIN catalog.core.allowed x ON t.Id=x.Id"
+        self.assertEqual(bind_monitoring_sql(sql), sql.replace("{target}", "IDENTIFIER(:dm8_target)"))
+        self.assertEqual(bind_monitoring_sql("NOT VALID SQL ("), "NOT VALID SQL (")
 
     def test_literals_identifiers_escapes_and_comments_are_not_bindings(self):
         for literal in [
@@ -162,46 +161,23 @@ class QualityGenerationTests(unittest.TestCase):
             with self.subTest(literal=literal):
                 sql = literal + " FROM {target} -- {references.unknown}"
                 self.assertEqual(
-                    bind_monitoring_sql(sql, {}),
-                    (literal + " FROM IDENTIFIER(:dm8_target) -- {references.unknown}", []),
+                    bind_monitoring_sql(sql),
+                    literal + " FROM IDENTIFIER(:dm8_target) -- {references.unknown}",
                 )
 
     def test_raw_strings_and_backtick_identifiers_do_not_escape_closing_quotes(self):
         for token in ["r'{references.unknown}\\'", 'R"{target}\\"', "`literal{target}\\`"]:
             sql = "SELECT " + token + " FROM {target}"
-            self.assertEqual(bind_monitoring_sql(sql, {}), ("SELECT " + token + " FROM IDENTIFIER(:dm8_target)", []))
-
-    def test_reference_usage_and_errors_come_only_from_actual_placeholders(self):
-        sql = "SELECT * FROM {references.z} JOIN {references.a} ON TRUE JOIN {references.z} ON TRUE"
-        self.assertEqual(bind_monitoring_sql(sql, {"a": {}, "z": {}, "unused": {}})[1], ["a", "z"])
-        with self.assertRaisesRegex(ValueError, "Unknown quality reference alias: unknown"):
-            bind_monitoring_sql("SELECT * FROM {references.unknown}", {})
-        with self.assertRaises(Datam8ValidationError) as caught:
-            notebook_quality(
-                entity(
-                    {
-                        "checks": [
-                            {
-                                "id": "bad",
-                                "execution": "monitoring",
-                                "expression": "TRUE",
-                                "sql": "SELECT * FROM {references.unknown}",
-                            }
-                        ]
-                    }
-                ),
-                "core.X",
-            )
-        self.assertEqual(
-            caught.exception.details, {"entityId": 77, "checkId": "bad", "field": "quality.checks.bad.sql"}
-        )
+            self.assertEqual(bind_monitoring_sql(sql), "SELECT " + token + " FROM IDENTIFIER(:dm8_target)")
 
     def test_fixture_null_semantics_are_explicit_in_the_model(self):
         checks = json.loads((ROOT / "tests/fixtures/quality/QualityProbe.json").read_text())["quality"]["checks"]
         for check in checks:
             if check["id"] in ["amount_range", "updated_fresh", "row_count", "email_completeness"]:
-                self.assertTrue(check["expression"].startswith("COALESCE("))
-                self.assertEqual(native_check(check)["check"]["arguments"]["expression"], check["expression"])
+                self.assertTrue(check["definition"]["expression"].startswith("COALESCE("))
+                self.assertEqual(
+                    native_check(check)["check"]["arguments"]["expression"], check["definition"]["expression"]
+                )
 
     def test_ddl_is_nullable_and_monitoring_has_only_metrics(self):
         ddl = eval(

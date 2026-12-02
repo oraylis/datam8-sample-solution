@@ -342,6 +342,9 @@ merge_builder = merge_builder.whenNotMatchedInsert(
     },
 )
 result = merge_builder.execute()
+{% if data.quality and data.quality.enforcement %}
+quality_target_written = True
+{% endif %}
 print(result)
 {%- else %}
 merge_builder = (
@@ -373,6 +376,9 @@ merge_builder = merge_builder.whenNotMatchedInsert(
     },
 )
 result = merge_builder.execute()
+{% if data.quality and data.quality.enforcement %}
+quality_target_written = True
+{% endif %}
 print(result)
 {%- endif %}
 {%- else %}
@@ -384,6 +390,9 @@ if union_df.limit(1).count() > 0:
         f"{catalog.name}.{zone}.{full_table_name}",
         mode="{{ data.spark_write_mode }}",
     )
+{% if data.quality and data.quality.enforcement %}
+    quality_target_written = True
+{% endif %}
 else:
     print("No source rows to write; keeping the existing target table unchanged.")
 {%- endif %}
@@ -681,6 +690,9 @@ merge_builder = merge_builder.whenNotMatchedInsert(
     },
 )
 result = merge_builder.execute()
+{% if data.quality and data.quality.enforcement %}
+quality_target_written = True
+{% endif %}
 print(result)
 {%- else %}
 merge_builder = (
@@ -712,6 +724,9 @@ merge_builder = merge_builder.whenNotMatchedInsert(
     },
 )
 result = merge_builder.execute()
+{% if data.quality and data.quality.enforcement %}
+quality_target_written = True
+{% endif %}
 print(result)
 {%- endif %}
 {%- else %}
@@ -723,6 +738,9 @@ final_write_df = final_df.select(
 )
 if final_write_df.limit(1).count() > 0:
     final_write_df.write.saveAsTable(table_name_ref, mode="{{ data.spark_write_mode }}")
+{% if data.quality and data.quality.enforcement %}
+    quality_target_written = True
+{% endif %}
 else:
     print("No transformed rows to write; keeping the existing target table unchanged.")
 {%- endif %}

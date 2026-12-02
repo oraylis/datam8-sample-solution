@@ -1,0 +1,138 @@
+{
+  "id": 9015,
+  "name": "QualityActionProbe",
+  "attributes": [
+    {
+      "ordinalNumber": 1,
+      "name": "Id",
+      "attributeType": "ID",
+      "dataType": {
+        "type": "int",
+        "nullable": true
+      },
+      "isBusinessKey": true,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 2,
+      "name": "Amount",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "double",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 3,
+      "name": "Email",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "string",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ordinalNumber": 4,
+      "name": "Updated",
+      "attributeType": "Regular",
+      "dataType": {
+        "type": "datetime",
+        "nullable": true
+      },
+      "isBusinessKey": false,
+      "dateAdded": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "sources": [],
+  "relationships": [],
+  "transformations": [
+    {
+      "stepNo": 1,
+      "name": "quality_probe_input",
+      "kind": "function",
+      "function": {
+        "source": "QualityProbe.py"
+      }
+    }
+  ],
+  "properties": [
+    {
+      "property": "jobs",
+      "value": "sales_daily"
+    },
+    {
+      "property": "write_mode",
+      "value": "overwrite"
+    }
+  ],
+  "quality": {
+    "maxFailureRatePct": 75,
+    "checks": [
+      {
+        "id": "keep_errors",
+        "execution": "enforcement",
+        "severity": "error",
+        "onViolation": "keep",
+        "definition": {
+          "type": "sql",
+          "expression": "Id NOT IN (1, 7)"
+        }
+      },
+      {
+        "id": "second_error",
+        "execution": "enforcement",
+        "severity": "error",
+        "onViolation": "keep",
+        "definition": {
+          "type": "sql",
+          "expression": "Id != 7"
+        }
+      },
+      {
+        "id": "info_drop",
+        "execution": "enforcement",
+        "severity": "info",
+        "onViolation": "drop",
+        "definition": {
+          "type": "sql",
+          "expression": "Id NOT IN (2, 3, 5)"
+        }
+      },
+      {
+        "id": "warning_quarantine",
+        "execution": "enforcement",
+        "severity": "warning",
+        "onViolation": "quarantine",
+        "definition": {
+          "type": "sql",
+          "expression": "Id NOT IN (3, 6)"
+        }
+      },
+      {
+        "id": "warning_fail",
+        "execution": "enforcement",
+        "severity": "warning",
+        "onViolation": "fail",
+        "definition": {
+          "type": "sql",
+          "expression": "Id != 5"
+        }
+      },
+      {
+        "id": "disabled_fail",
+        "execution": "enforcement",
+        "severity": "error",
+        "onViolation": "fail",
+        "definition": {
+          "type": "sql",
+          "expression": "FALSE"
+        },
+        "enabled": false
+      }
+    ]
+  }
+}

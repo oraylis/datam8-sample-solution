@@ -11,12 +11,27 @@ quality_aggregates = [
         1,
     ).otherwise(0)).alias("skipped_rows"),
 ]
+quality_failed_rules = []
 for rule_index, rule in enumerate(quality_record_rules):
     result_column = "_errors" if rule.get("severity", "error") == "error" else "_warnings"
     rule_failed = F.coalesce(
         F.exists(F.col(result_column), lambda failure: failure["name"] == rule["id"]), F.lit(False)
     )
+    quality_failed_rules.append(rule_failed)
     quality_aggregates.append(F.sum(F.when(rule_failed, 1).otherwise(0)).alias(f"failed_{rule_index}"))
+{% if quality_execution == "enforcement" %}
+quality_row_action = F.greatest(
+    F.lit(0),
+    *(F.when(failed, quality_runtime.violation_priority(rule)).otherwise(0)
+      for rule, failed in zip(quality_record_rules, quality_failed_rules, strict=True)),
+)
+{% endif %}
+{% if quality_execution == "enforcement" %}
+quality_aggregates.extend(
+    F.sum(F.when(quality_row_action == priority, 1).otherwise(0)).alias(action + "_rows")
+    for action, priority in quality_runtime.ACTION_PRIORITY.items()
+)
+{% endif %}
 quality_counts = {{ quality_record_df }}.agg(*quality_aggregates).first().asDict()
 if quality_counts["skipped_rows"]:
     raise ValueError("DQX skipped checks due to invalid technical configuration; refusing a partial evaluation")

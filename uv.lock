@@ -227,7 +227,7 @@ wheels = [
 [[package]]
 name = "datam8"
 version = "2.1.1"
-source = { git = "https://github.com/oraylis/datam8-cli?rev=ad5baa5a3514e6a11d74c60c36a2ea844632d5cc#ad5baa5a3514e6a11d74c60c36a2ea844632d5cc" }
+source = { git = "https://github.com/oraylis/datam8-cli?rev=d4eaf21cd8d8eefd05f60d4041e86bd57c1e697e#d4eaf21cd8d8eefd05f60d4041e86bd57c1e697e" }
 dependencies = [
     { name = "deepdiff" },
     { name = "jinja2" },
@@ -258,7 +258,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datam8", extras = ["sql"], git = "https://github.com/oraylis/datam8-cli?rev=ad5baa5a3514e6a11d74c60c36a2ea844632d5cc" },
+    { name = "datam8", extras = ["sql"], git = "https://github.com/oraylis/datam8-cli?rev=d4eaf21cd8d8eefd05f60d4041e86bd57c1e697e" },
     { name = "pathspec", specifier = "==1.1.1" },
     { name = "pyyaml", specifier = "==6.0.3" },
 ]

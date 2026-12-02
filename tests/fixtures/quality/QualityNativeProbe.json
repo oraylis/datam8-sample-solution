@@ -71,44 +71,60 @@
   ],
   "quality": {
     "maxFailureRatePct": 25,
-    "references": {
-      "permitted": {
-        "entityId": 9012
-      }
-    },
     "checks": [
       {
         "id": "native_required",
         "execution": "enforcement",
-        "expression": "Id IS NOT NULL AND Amount IS NOT NULL"
+        "definition": {
+          "type": "sql",
+          "expression": "Id IS NOT NULL AND Amount IS NOT NULL"
+        }
       },
       {
         "id": "native_allowed",
         "execution": "enforcement",
-        "expression": "Id IS NULL OR Id IN (1, 2, 4)"
+        "definition": {
+          "type": "sql",
+          "expression": "Id IS NULL OR Id IN (1, 2, 4)"
+        }
       },
       {
         "id": "native_unique_input",
         "execution": "enforcement",
-        "expression": "Id IS NULL OR COUNT(*) OVER (PARTITION BY Id) = 1"
+        "definition": {
+          "type": "sql",
+          "expression": "Id IS NULL OR COUNT(*) OVER (PARTITION BY Id) = 1"
+        }
       },
       {
         "id": "native_email",
         "execution": "enforcement",
         "severity": "warning",
-        "expression": "Email IS NOT NULL AND LENGTH(TRIM(Email)) > 0"
+        "definition": {
+          "type": "sql",
+          "expression": "Email IS NOT NULL AND LENGTH(TRIM(Email)) > 0"
+        }
       },
       {
         "id": "native_unique_target",
         "execution": "monitoring",
-        "expression": "Id IS NULL OR COUNT(*) OVER (PARTITION BY Id) = 1"
+        "definition": {
+          "type": "sql",
+          "expression": "Id IS NULL OR COUNT(*) OVER (PARTITION BY Id) = 1"
+        }
       },
       {
-        "id": "native_reference",
+        "id": "native_allowed_summary",
         "execution": "monitoring",
-        "sql": "SELECT COUNT(*) AS checked_rows, SUM(CASE WHEN t.Id IS NOT NULL AND r.Id IS NULL THEN 1 ELSE 0 END) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target} t LEFT JOIN (SELECT DISTINCT Id FROM {references.permitted}) r ON t.Id = r.Id",
-        "expression": "COALESCE(measured_value = 0, FALSE)",
-        "onEmpty": "no_data"
+        "definition": {
+          "type": "sql",
+          "expression": "COALESCE(measured_value = 0, FALSE)"
+        },
+        "input": {
+          "type": "sql",
+          "query": "SELECT COUNT(*) AS checked_rows, SUM(CASE WHEN t.Id IS NOT NULL AND r.Id IS NULL THEN 1 ELSE 0 END) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target} t LEFT JOIN (SELECT Id FROM VALUES (1), (2) AS permitted(Id)) r ON t.Id = r.Id",
+          "onEmpty": "no_data"
+        }
       }
     ]
   }

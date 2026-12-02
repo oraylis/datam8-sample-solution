@@ -27,11 +27,6 @@ if not catalog_name:
 dbutils.widgets.text("quality_upstream_task", "")
 dbutils.widgets.text("quality_upstream_result", "")
 dbutils.widgets.text("quality_upstream_attempt", "")
-dbutils.widgets.text("quality_reference_results", "{}")
-import json
-
-if any(state != "success" for state in json.loads(dbutils.widgets.get("quality_reference_results")).values()):
-    dbutils.notebook.exit("SKIPPED_REFERENCE_LOAD_FAILURE")
 quality_upstream_task = dbutils.widgets.get("quality_upstream_task")
 quality_upstream_result = dbutils.widgets.get("quality_upstream_result")
 if quality_upstream_task and quality_upstream_result != "success":
@@ -64,12 +59,12 @@ monitoring_metrics = []
 
 # MAGIC %md
 # MAGIC ## Row monitoring on the complete target
-# MAGIC SQL expressions or native functions and arguments are passed unchanged to DQX.
+# MAGIC SQL and native definitions run through the DQX adapter.
 
 # COMMAND ----------
 
 monitoring_checks = {{ data.quality.row_checks_literal | safe }}
-quality_record_rules = [rule for rule in quality_rules["quality"]["checks"] if rule["execution"] == "monitoring" and "sql" not in rule]
+quality_record_rules = {{ data.quality.row_rules_literal | safe }}
 quality_runtime.validate_row_preserving_checks(monitoring_checks)
 monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, monitoring_checks)
 {% set quality_record_df = 'monitoring_checked_df' %}
@@ -97,7 +92,7 @@ monitoring_rows = monitoring_input_df.take(2)
 monitoring_value = quality_runtime.validate_aggregate_result(monitoring_schema, monitoring_rows)
 monitoring_input_df = spark.createDataFrame(monitoring_rows, schema=monitoring_schema)
 # no_data skips business evaluation after validating the result's shape and values.
-if monitoring_value["checked_rows"] == 0 and rule.get("onEmpty", "evaluate") == "no_data":
+if monitoring_value["checked_rows"] == 0 and rule["input"].get("onEmpty", "evaluate") == "no_data":
     monitoring_status = "NO_DATA"
 else:
     quality_runtime.validate_row_preserving_checks(monitoring_checks)

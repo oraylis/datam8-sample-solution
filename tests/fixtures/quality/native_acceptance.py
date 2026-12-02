@@ -1,5 +1,5 @@
 # Databricks notebook source
-"""Opt-in acceptance of generated SQL expressions, windows and entity references."""
+"""Opt-in acceptance of generated SQL expressions, windows and aggregate checks."""
 
 from importlib.metadata import version
 import json
@@ -26,13 +26,6 @@ from fixture_support import notebook_configuration, expect_expression_failure  #
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.acceptance")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.quality")
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog}`.core")
-reference_params = {"catalog_name": catalog, "owner": dbutils.widgets.get("owner")}
-for phase in ("ddl", "dml"):
-    dbutils.notebook.run(
-        str(root / f"output/databricks/notebooks/020-Core/{phase}/MasterData/Customer/QualityReferenceProbe"),
-        180,
-        reference_params,
-    )
 input_table = catalog + ".acceptance.native_input"
 schema = "Id INT, Amount DOUBLE, Email STRING, Updated TIMESTAMP"
 now = datetime.now(timezone.utc)
@@ -81,10 +74,10 @@ def metrics(audit_run):
 
 main = metrics(run_id)
 assert len(main) == 6, main
-assert main["native_required"]["failed_rows"] == 1  # one rule expands across two columns
+assert main["native_required"]["failed_rows"] == 1  # one compound SQL rule
 assert main["native_email"]["failed_rows"] == 2 and main["native_email"]["severity"] == "warning"
 assert main["native_unique_target"]["status"] == "PASSED"
-assert main["native_reference"]["status"] == "FAILED"
+assert main["native_allowed_summary"]["status"] == "FAILED"
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
 dbutils.notebook.run(paths["quality"], 180, params)
 assert len(metrics(run_id)) == 6  # replaying the same audit identity is idempotent

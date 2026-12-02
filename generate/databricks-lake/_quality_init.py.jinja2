@@ -27,9 +27,6 @@ quality_engine = DQEngineCore(WorkspaceClient(), spark)
 {% if quality_mode == 'monitoring' and data.quality.monitoring_aggregates %}
 quality_query_args = {
     "dm8_target": ".".join(quality_runtime.quote(part) for part in quality_target.split(".")),
-{% for alias, table in data.quality.get("reference_tables", {}).items() %}
-    "dm8_ref_{{ alias }}": quality_runtime.quote(catalog_name) + {{ table | safe }},
-{% endfor %}
 }
 {% endif %}
 print({

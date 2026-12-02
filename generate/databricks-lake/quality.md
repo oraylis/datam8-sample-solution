@@ -1,94 +1,69 @@
 # Quality Runtime Reference
 
-The shared DataM8 schema requires `id`, `execution` and exactly one of
-`expression` or `function`. Native checks optionally contain an `arguments` JSON
-object with arbitrary nested values; omitted arguments execute as `{}`. Shared fields are
-optional `severity` (default `error`), `description`, monitoring-only `sql` and
-`onEmpty` (`evaluate` by default, only with `sql`). `quality.maxFailureRatePct`
-controls the entity gate; `quality.references` binds aliases to active entity IDs.
-Unknown fields and older formats are rejected. There is no migration or converter.
+The DataM8 Quality v2 contract stores each check's execution mode, metadata and
+a SQL or native definition. This target runs enabled rules with
+`databricks-labs-dqx==0.17.2` and generates no Quality sidecar files.
 
-## Literal SQL and native functions
+## SQL and native definitions
 
-This solution uses `databricks-labs-dqx==0.17.2` for both definitions through the
-same `apply_checks_by_metadata()` call in the existing notebooks. SQL checks
-generate `sql_expression` rules. The model's `expression` is passed byte-for-byte unchanged as
-`check.arguments.expression`: no COALESCE wrapper, parentheses, SQL parsing,
-function substitution, clock binding, optimization or dialect translation.
-`CURRENT_TIMESTAMP` and `TIMESTAMPDIFF` retain their native Databricks semantics.
-Use the SQL dialect supported by the selected runtime. Model, CLI and frontend
-validate the structure, not SQL syntax, resolution or Boolean types.
-
-The DQX rule `name` is the DataM8 check ID. Severity selects native `error` or
-`warn`; a SQL check's description supplies `msg`. Native descriptions remain
-DataM8 metadata and are never inserted into function arguments. DQX generates its own
-message when appropriate. Native function names and arguments pass unchanged,
-without extra defaults, SQL conversion or function-specific validation. Unknown
-functions and invalid arguments fail technically in DQX at runtime. There is no
-custom check-ID metadata or catalogue of check types. Native DQX functions are
-platform-specific and are not automatically transferable to Microsoft Fabric;
-the Fabric generator is unchanged.
-
-### Model examples
-
-SQL remains valid without migration:
+SQL expressions reach DQX unchanged. Use Databricks SQL syntax and express
+NULL behavior in the expression when needed.
 
 ```json
-{"id":"amount_positive","execution":"enforcement","expression":"COALESCE(Amount >= 0, FALSE)"}
+{
+  "id": "amount_positive",
+  "execution": "enforcement",
+  "definition": {"type": "sql", "expression": "COALESCE(Amount >= 0, FALSE)"}
+}
 ```
 
-Native required-field, range, uniqueness and aggregate-completeness examples:
+The DQX adapter executes a native JSON object that describes a single DQX rule.
+JSON arrays, YAML and text can be stored in the DataM8 model and are rejected
+for enabled checks on this target. DQX validates functions and their arguments
+at runtime. The adapter preserves native metadata such as `filter`,
+`message_expr` and `user_metadata`. It rejects conflicting `name` or
+`criticality` values and `for_each_column` lists that expand to multiple rules.
 
 ```json
-[
-  {"id":"id_required","execution":"enforcement","function":"is_not_null","arguments":{"column":"Id"}},
-  {"id":"amount_range","execution":"monitoring","function":"is_in_range","arguments":{"column":"Amount","min_limit":0,"max_limit":100,"allow_nulls":false}},
-  {"id":"customer_unique","execution":"enforcement","function":"is_unique","arguments":{"columns":["CustomerId"],"nulls_distinct":true}},
-  {"id":"email_completeness","execution":"monitoring","sql":"SELECT COUNT(*) AS checked_rows, COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target}","function":"is_not_less_than","arguments":{"column":"measured_value","limit":0.95,"allow_nulls":false},"onEmpty":"no_data"}
-]
+{
+  "id": "customer_unique",
+  "execution": "enforcement",
+  "definition": {
+    "type": "native",
+    "format": "json",
+    "value": {
+      "check": {"function": "is_unique", "arguments": {"columns": ["CustomerId"], "nulls_distinct": true}}
+    }
+  }
+}
 ```
 
-The complete [mixed function fixture](../../tests/fixtures/quality/QualityFunctionProbe.json)
-uses the same grouping, SQL bindings, audit tables, metrics and quality gate.
-For example, its generated DML contains:
+The adapter uses the check ID as `name`. Error uses DQX's error channel;
+warning and info use its warn channel. The metric retains the original
+DataM8 severity. A SQL rule's description still supplies the DQX message.
+For example, the native check above generates:
 
 ```python
-enforcement_checks = [
-    {'name': 'id_required', 'criticality': 'error', 'check': {'function': 'is_not_null', 'arguments': {'column': 'Id'}}},
-    # Other SQL and native rules share this list.
-]
-quality_checked_df = quality_engine.apply_checks_by_metadata(input_df, enforcement_checks)
+{
+    "name": "customer_unique",
+    "criticality": "error",
+    "check": {"function": "is_unique", "arguments": {"columns": ["CustomerId"], "nulls_distinct": True}},
+}
 ```
 
-Its monitoring notebook uses `is_valid_email` and `is_in_range` on the committed
-target and `is_not_less_than` on the materialized `measured_value`, all through
-the same metadata API. The [payload implementation](__modules/quality_payloads.py)
-has one shared `native_check()` for all three groups.
-
-NULL handling belongs to the model and the native engine. To fail a nullable
-comparison explicitly, use `COALESCE(Amount >= 0, FALSE)`. For freshness with a
-nullable measurement use `COALESCE(measured_value BETWEEN 0 AND 300, FALSE)`.
-The generator never inserts that logic. Rules, SQL and run/audit configuration
-appear directly in the DML and monitoring notebooks; no Quality manifests or
-rule YAML files are generated or loaded.
+The [mixed fixture](../../tests/fixtures/quality/QualityFunctionProbe.json)
+includes checks over committed target rows and a native check over the
+materialized aggregate result.
 
 ## Monitoring bindings and result contract
 
-Monitoring SQL is also unchanged except for `{target}` and declared
-`{references.alias}` placeholders. A small scanner skips SQL strings, quoted
-identifiers (including doubled quotes), [raw SQL literals](https://docs.databricks.com/aws/en/sql/language-manual/data-types/string-type)
-and comments, then binds real placeholders through
-`IDENTIFIER(:dm8_target)` and `IDENTIFIER(:dm8_ref_alias)` parameters. Table names
-are resolved from the model and safely quoted. Unknown aliases are binding errors.
-Only references actually used outside quotes/comments add job dependencies.
-Reference targets must be active model entities with generated Databricks tables
-in stage, core or curated. Raw, consumer and unmapped/root entities are rejected
-with an entity/alias binding error; raw tables are source-specific and cannot be
-selected unambiguously by entity ID.
-This is table binding, not a SQL parser or a SQL capability allow-list. Native
-physical SQL table names are not blocked and are subject to runtime permissions.
+Monitoring SQL is unchanged except for `{target}` outside quoted values and
+comments. The adapter binds the target through Databricks
+`IDENTIFIER(:dm8_target)` with a quoted table name. Cross-table queries supply
+their own executable relation and their deployment must establish load order
+and freshness across environments.
 
-Without `sql`, row monitoring evaluates the complete committed target; empty input
+Without `input`, row monitoring evaluates the complete committed target. Empty input
 reports NO_DATA. An aggregate query must return exactly one row and exactly:
 
 - `checked_rows`: a nonnegative, non-NULL integer fitting BIGINT.
@@ -99,16 +74,15 @@ collected result and recreates a DataFrame from exactly those values for DQX.
 The DQX action cannot re-execute the original query: measured value and status
 share the same result even for mutable sources or volatile SQL functions. The
 technical helper validates the collected shape, types and values, not SQL.
-`onEmpty: no_data` reports NO_DATA when `checked_rows = 0` and skips the DQX
+`input.onEmpty: no_data` reports NO_DATA when `checked_rows = 0` and skips the DQX
 condition after result validation; `evaluate` executes the condition. Aggregate
 `failed_rows` stays NULL. Monitoring violations become results; observable
 technical errors or DQX skips fail the task.
 
 The [basic fixture](../../tests/fixtures/quality/QualityProbe.json) expresses
-completeness, freshness and row count directly in SQL. The
-[window/reference fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
-uses a [model entity reference](../../tests/fixtures/quality/QualityReferenceProbe.json).
-Its SQL explicitly deduplicates reference keys and defines NULL/filter semantics.
+completeness, freshness and row count in SQL. The
+[window fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
+uses inline permitted values for a self-contained aggregate check.
 
 ## Enforcement, audit and jobs
 
@@ -130,10 +104,16 @@ same boundary protects row-monitoring counts and single-row aggregate results.
 An aggregate DQX result must still contain exactly one row. This relies on DQX's
 contract; custom functions that falsely claim row preservation are unsupported.
 
-Error rows enter quarantine; warnings remain in the valid stream. Empty and
-all-invalid outputs preserve existing targets. The gate counts each erroneous
-row once and fails strictly above its configured percentage, after valid target
-writes and metric persistence. These remain separate Delta transactions.
+Without an override, errors route to quarantine and warnings and info stay in
+the target stream. A check can explicitly keep, drop, quarantine or fail.
+When a row violates several checks, the highest priority wins: fail,
+quarantine, drop, keep. The job writes metrics and aborts on a fail violation
+before writing either the target or quarantine. Empty and fully excluded
+outputs preserve existing targets.
+
+The gate counts each row with at least one error once, regardless of its
+action. It fails strictly above the configured percentage after regular
+writes and metrics. The quality gate and the fail action use separate paths.
 
 Only entities with enforcement checks receive a nullable quarantine table with
 `__dm8_dq_audit`, without target identity, NOT NULL or PK constraints. Every
@@ -142,17 +122,11 @@ schemas, rule-set hashes, run/attempt IDs and idempotent transaction identities
 remain in use. Whole business records are not automatically displayed.
 
 Monitoring-only DML has no Quality/DQX imports or library dependency. Mixed jobs
-retain ALL_DONE and the attempt-specific committed-gate signal: technical failures,
-failed all-invalid loads and failed reference loads skip monitoring evaluation;
-successful empty loads retain their normal monitoring behavior. Repairs cannot
-reuse an earlier attempt's signal. Cycle detection, schedules and ordinary job
-orchestration are unchanged. Reference load dependencies are added only when the
-referenced entity runs in the same load job. Cross-job references require a table
-that has already been provisioned and loaded successfully; external orchestration
-must establish the required order and freshness. Quality does not start another
-load job, add cross-job edges or inspect another job's latest load status. An
-existing older table can therefore be read after an unrelated load failure.
-Quality jobs require classic compute.
+retain ALL_DONE and use an attempt-specific signal written only after a
+successful Target write followed by a gate failure. Technical failures and
+fail-action aborts skip monitoring. Successful empty loads keep their existing
+behavior. Entities with only disabled checks generate no Quality artifacts or
+tasks. Quality jobs require classic compute.
 
 ## Runtime and permission boundaries
 

@@ -2,17 +2,19 @@
 
 # MAGIC %md
 # MAGIC ## Enforcement: evaluate input and route invalid rows
-# MAGIC Error rows enter quarantine; warning-only rows remain valid. Metrics and the quality gate follow the target write.
+# MAGIC Violations select a row action. The error rate is calculated separately from routing.
 
 # COMMAND ----------
 
 quality_input_columns = {{ quality_input }}.columns
-quality_record_rules = [rule for rule in quality_rules["quality"]["checks"] if rule["execution"] == "enforcement"]
+quality_record_rules = {{ data.quality.enforcement_rules_literal | safe }}
 enforcement_checks = {{ data.quality.enforcement_checks_literal | safe }}
 enforcement_metrics = []
 quality_checked_df = None
 quality_total_rows = 0
 quality_error_rows = 0
+quality_quarantine_rows = 0
+quality_target_written = False
 if enforcement_checks:
     quality_runtime.validate_target_columns({{ quality_input }}.schema)
     quality_runtime.validate_row_preserving_checks(enforcement_checks)
@@ -24,10 +26,24 @@ if enforcement_checks:
 {% filter indent(8, true) %}{% include '_quality_records.py.jinja2' %}{% endfilter %}
         quality_total_rows = quality_counts["total_rows"]
         quality_error_rows = quality_counts["error_rows"] or 0
-        quality_invalid_df = quality_checked_df.where(quality_has_errors).select(*quality_input_columns, "_errors", "_warnings")
-        {{ quality_input }} = quality_checked_df.where(~quality_has_errors).select(*quality_input_columns)
-        print({"input_rows": quality_total_rows, "valid_rows": quality_total_rows - quality_error_rows,
-               "error_rows": quality_error_rows, "warning_rows": quality_counts["warning_rows"] or 0})
+        quality_quarantine_rows = quality_counts["quarantine_rows"] or 0
+        if quality_counts["fail_rows"]:
+            quality_runtime.write_metrics(enforcement_metrics, quality_context)
+            raise quality_runtime.QualityViolationFailed(
+                f"Quality fail action blocked this load ({quality_counts['fail_rows']} input rows)"
+            )
+        quality_invalid_df = quality_checked_df.where(
+            quality_row_action == quality_runtime.ACTION_PRIORITY["quarantine"]
+        ).select(*quality_input_columns, "_errors", "_warnings")
+        {{ quality_input }} = quality_checked_df.where(
+            quality_row_action <= quality_runtime.ACTION_PRIORITY["keep"]
+        ).select(*quality_input_columns)
+        print({
+            "input_rows": quality_total_rows,
+            "error_rows": quality_error_rows,
+            "quarantine_rows": quality_quarantine_rows,
+            "drop_rows": quality_counts["drop_rows"] or 0,
+        })
     except Exception:
         quality_checked_df.unpersist()
         raise
@@ -41,7 +57,7 @@ if enforcement_checks:
 # COMMAND ----------
 
 if enforcement_checks:
-    quality_runtime.write_quarantine(quality_invalid_df, quality_error_rows, quality_context)
+    quality_runtime.write_quarantine(quality_invalid_df, quality_quarantine_rows, quality_context)
 # Do not overwrite an existing target with empty or all-invalid input.
 if {{ quality_input }}.isEmpty():
 {% filter indent(4, true) %}{% include '_quality_finish.py.jinja2' %}{% endfilter %}

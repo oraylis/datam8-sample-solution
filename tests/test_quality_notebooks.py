@@ -33,6 +33,7 @@ class QualityNotebookTests(unittest.TestCase):
             (9007, "QualitySummaryProbe", "summary"),
             (9008, "QualityEnforceProbe", "enforcement"),
             (9009, "QualityNoneProbe", "none"),
+            (9014, "QualityDisabledProbe", "disabled"),
             (9010, "QualityNoDmlProbe", "no_dml"),
         ]:
             entity = json.loads(json.dumps(original))
@@ -49,6 +50,9 @@ class QualityNotebookTests(unittest.TestCase):
                 entity["quality"]["checks"] = checks[:3]
             elif mode == "none":
                 entity["quality"]["checks"] = []
+            elif mode == "disabled":
+                for check in checks:
+                    check["enabled"] = False
             elif mode == "no_dml":
                 entity["transformations"] = []
             path = cls.root / "model/020-Core/MasterData/Customer"
@@ -56,12 +60,11 @@ class QualityNotebookTests(unittest.TestCase):
             (path / name).mkdir(exist_ok=True)
             shutil.copy2(ROOT / "tests/fixtures/quality/QualityProbe.py", path / "QualityProbe.py")
         native = json.loads((ROOT / "tests/fixtures/quality/QualityNativeProbe.json").read_text())
-        reference = json.loads((ROOT / "tests/fixtures/quality/QualityReferenceProbe.json").read_text())
-        (path / "QualityReferenceProbe.json").write_text(json.dumps(reference))
-        shutil.copy2(ROOT / "tests/fixtures/quality/QualityReferenceProbe.py", path / "QualityReferenceProbe.py")
         (path / "QualityNativeProbe.json").write_text(json.dumps(native))
         functions = json.loads((ROOT / "tests/fixtures/quality/QualityFunctionProbe.json").read_text())
         (path / "QualityFunctionProbe.json").write_text(json.dumps(functions))
+        actions = ROOT / "tests/fixtures/quality/QualityActionProbe.json"
+        shutil.copy2(actions, path / actions.name)
         result = subprocess.run(
             [
                 sys.executable,
@@ -152,10 +155,14 @@ class QualityNotebookTests(unittest.TestCase):
     def test_enforcement_order_split_and_gate_are_visible(self):
         code = self.notebook("dml")
         self.assertIn("quality_engine.apply_checks_by_metadata", code)
-        self.assertIn("where(~quality_has_errors).select(*quality_input_columns)", code)
+        self.assertIn('quality_row_action <= quality_runtime.ACTION_PRIORITY["keep"]', code)
         self.assertIn("failure_rate_pct > max_failure_rate_pct", code)
         self.assertIn("SKIPPED_EMPTY_QUALITY_OUTPUT", code)
+        self.assertLess(
+            code.index("raise quality_runtime.QualityViolationFailed"), code.index("quality_runtime.write_quarantine(")
+        )
         self.assertLess(code.index("quality_runtime.write_quarantine("), code.index("final_write_df.write"))
+        self.assertIn("if quality_target_written:", code)
         self.assertLess(code.index("final_write_df.write"), code.rindex("quality_runtime.write_metrics("))
         self.assertLess(
             code.rindex("quality_runtime.write_metrics("), code.rindex("raise quality_runtime.QualityThresholdExceeded")
@@ -182,9 +189,10 @@ class QualityNotebookTests(unittest.TestCase):
         self.assertIn("monitoring_sql =", self.notebook("quality", "QualityMonitorProbe"))
         self.assertNotIn("monitoring_sql =", self.notebook("quality", "QualityRowsProbe"))
         self.assertNotIn("apply_checks_by_metadata(monitoring_df,", self.notebook("quality", "QualitySummaryProbe"))
-        for name in ["QualityEnforceProbe", "QualityNoneProbe"]:
+        for name in ["QualityEnforceProbe", "QualityNoneProbe", "QualityDisabledProbe"]:
             self.assertFalse((self.output / f"notebooks/020-Core/quality/MasterData/Customer/{name}.py").exists())
         self.assertNotIn("quality_runtime", self.notebook("dml", "QualityNoneProbe"))
+        self.assertNotIn("quality_runtime", self.notebook("dml", "QualityDisabledProbe"))
         self.assertNotIn("enforcement_metrics", self.notebook("dml", "QualityNoDmlProbe"))
 
     def test_monitoring_only_has_no_dqx_in_load_notebook_or_task(self):
@@ -206,14 +214,12 @@ class QualityNotebookTests(unittest.TestCase):
                 self.assertNotIn("run_if", task)
                 self.assertIn("libraries", task)
 
-    def test_gate_monitoring_is_attempt_guarded_and_native_references_are_resolved(self):
+    def test_gate_monitoring_is_attempt_guarded_and_depends_on_its_load(self):
         code = self.notebook("quality")
         self.assertLess(code.index("quality_upstream_result"), code.index("DQEngineCore"))
         self.assertIn('quality_gate_signal.get("attempt")', code)
         self.assertIn('quality_context["attemptId"]', self.notebook("dml"))
         native_code = self.notebook("dml", "QualityNativeProbe")
-        monitor_code = self.notebook("quality", "QualityNativeProbe")
-        self.assertIn("MasterData_Customer_QualityReferenceProbe", monitor_code)
         assignment = next(
             n
             for n in ast.walk(ast.parse(native_code))
@@ -224,7 +230,7 @@ class QualityNotebookTests(unittest.TestCase):
         fixture = json.loads((ROOT / "tests/fixtures/quality/QualityNativeProbe.json").read_text())
         self.assertEqual(
             [r["check"]["arguments"]["expression"] for r in native],
-            [r["expression"] for r in fixture["quality"]["checks"] if r["execution"] == "enforcement"],
+            [r["definition"]["expression"] for r in fixture["quality"]["checks"] if r["execution"] == "enforcement"],
         )
         self.assertTrue(all("user_metadata" not in check for check in native))
         jobs = yaml.safe_load((self.output / "jobs/load_sales_daily.yml").read_text())["resources"]["jobs"]
@@ -233,13 +239,9 @@ class QualityNotebookTests(unittest.TestCase):
         self.assertEqual(monitor["run_if"], "ALL_DONE")
         self.assertIn("{{tasks.", monitor["notebook_task"]["base_parameters"]["quality_upstream_result"])
         self.assertEqual(monitor["libraries"], [{"pypi": {"package": "databricks-labs-dqx==0.17.2"}}])
-        self.assertTrue(
-            any(
-                "QualityReferenceProbe" in dependency["task_key"]
-                or dependency["task_key"].endswith("qualityreferenceprobe")
-                for dependency in monitor["depends_on"]
-            )
-        )
+        self.assertEqual(monitor["depends_on"], [{"task_key": "core_masterdata_customer_qualitynativeprobe"}])
+        self.assertNotIn("quality_reference_results", monitor["notebook_task"]["base_parameters"])
+        self.assertFalse(any(t["task_key"] == "quality_monitor_9014" for t in tasks))
 
     def test_native_rule_changes_and_last_rule_deletion_remove_stale_assets(self):
         with tempfile.TemporaryDirectory(prefix="dm8-native-crud-") as temporary:
@@ -261,7 +263,7 @@ class QualityNotebookTests(unittest.TestCase):
                     entity["quality"]["checks"] = []
                 else:
                     if mode == "enforcement":
-                        entity["quality"]["checks"] = [c for c in entity["quality"]["checks"] if "sql" not in c]
+                        entity["quality"]["checks"] = [c for c in entity["quality"]["checks"] if "input" not in c]
                     for check in entity["quality"]["checks"]:
                         check["execution"] = mode
                 entity_path.write_text(json.dumps(entity))
@@ -319,8 +321,8 @@ class QualityNotebookTests(unittest.TestCase):
             entity_path = root / "model/020-Core/MasterData/Customer/QualityProbe.json"
             data = json.loads(entity_path.read_text())
             expression = "NOT VALID SQL ( CURRENT_TIMESTAMP TIMESTAMPDIFF("
-            data["quality"]["checks"][0]["expression"] = expression
-            data["quality"]["checks"][-1]["sql"] = "invalid SELECT FROM {target} -- keep this"
+            data["quality"]["checks"][0]["definition"]["expression"] = expression
+            data["quality"]["checks"][-1]["input"]["query"] = "invalid SELECT FROM {target} -- keep this"
             entity_path.write_text(json.dumps(data))
             result = subprocess.run(
                 [
@@ -390,67 +392,3 @@ class QualityNotebookTests(unittest.TestCase):
         exec(compile(ast.Module(body=tree.body[start : end + 1], type_ignores=[]), "aggregate", "exec"), namespace)
         self.assertEqual(actions, ["source query"])
         self.assertEqual(metrics, [(1, "PASSED")])
-
-    def test_reference_without_matching_databricks_table_is_rejected_with_alias(self):
-        for folder in ("040-Consumer", "raw"):
-            with self.subTest(folder=folder), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary) / "solution"
-                shutil.copytree(self.root, root, ignore=shutil.ignore_patterns("output", "__pycache__"))
-                reference = root / "model/020-Core/MasterData/Customer/QualityReferenceProbe.json"
-                destination = root / "model" / folder / "QualityReferenceProbe.json"
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                reference.rename(destination)
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "datam8",
-                        "generate",
-                        "databricks",
-                        "-s",
-                        str(root / "ORAYLISDatabricksSample.dm8s"),
-                        "--clean-output",
-                    ],
-                    cwd=root,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("quality reference permitted (entityId 9012)", result.stdout + result.stderr)
-                self.assertIn("no supported Databricks target table", result.stdout + result.stderr)
-
-    def test_cross_job_reference_requires_preprovisioned_table_without_starting_jobs(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary) / "solution"
-            shutil.copytree(self.root, root, ignore=shutil.ignore_patterns("output", "__pycache__"))
-            path = root / "model/020-Core/MasterData/Customer/QualityReferenceProbe.json"
-            data = json.loads(path.read_text())
-            next(p for p in data["properties"] if p["property"] == "jobs")["value"] = "sales_weekly"
-            path.write_text(json.dumps(data))
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "datam8",
-                    "generate",
-                    "databricks",
-                    "-s",
-                    str(root / "ORAYLISDatabricksSample.dm8s"),
-                    "--clean-output",
-                ],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            jobs = yaml.safe_load((root / "output/databricks/jobs/load_sales_daily.yml").read_text())["resources"][
-                "jobs"
-            ]
-            tasks = [t for job in jobs.values() for t in job["tasks"]]
-            monitor = next(t for t in tasks if t["task_key"] == "quality_monitor_9011")
-            self.assertEqual(monitor["depends_on"], [{"task_key": "core_masterdata_customer_qualitynativeprobe"}])
-            self.assertFalse(any("run_job_task" in t for t in tasks))
-            code = (
-                root / "output/databricks/notebooks/020-Core/quality/MasterData/Customer/QualityNativeProbe.py"
-            ).read_text()
-            self.assertIn("MasterData_Customer_QualityReferenceProbe", code)
