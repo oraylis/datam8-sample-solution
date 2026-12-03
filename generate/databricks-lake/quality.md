@@ -18,8 +18,9 @@ NULL behavior in the expression when needed.
 ```
 
 The DQX adapter executes a native JSON object that describes a single DQX rule.
-JSON arrays, YAML and text can be stored in the DataM8 model and are rejected
-for enabled checks on this target. DQX validates functions and their arguments
+Arrays can appear within that object. The DataM8 model can store native YAML
+and text strings, which this target rejects for enabled checks.
+DQX validates functions and their arguments
 at runtime. The adapter preserves native metadata such as `filter`,
 `message_expr` and `user_metadata`. It rejects conflicting `name` or
 `criticality` values and `for_each_column` lists that expand to multiple rules.

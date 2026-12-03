@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from datam8.errors import Datam8ValidationError
+from datam8_model.quality import Quality
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "generate/databricks-lake/__modules"))
@@ -15,7 +16,7 @@ from quality_payloads import bind_monitoring_sql, native_check, notebook_quality
 
 
 def entity(quality):
-    return SimpleNamespace(id=77, quality=SimpleNamespace(checks=quality["checks"], model_dump=lambda **_: quality))
+    return SimpleNamespace(id=77, quality=Quality.model_validate(quality))
 
 
 class QualityGenerationTests(unittest.TestCase):
@@ -44,7 +45,7 @@ class QualityGenerationTests(unittest.TestCase):
                 native_check({**rule, "definition": {**definition, "value": {**value, **changes}}})
 
     def test_unsupported_active_native_formats_fail_with_check_context(self):
-        for format_, value in [("yaml", "name: example"), ("text", "raw"), ("json", [])]:
+        for format_, value in [("yaml", "name: example"), ("text", "raw")]:
             rule = {
                 "id": "bad",
                 "execution": "monitoring",
