@@ -186,13 +186,13 @@ table_instance.set_column_tags("{{ column.column }}", {{ column.tags_repr | safe
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Quality storage
-# MAGIC Central metrics record each check result.
+# MAGIC ## Quality audit tables
+# MAGIC
+# MAGIC - `quality.dqx_metrics` stores each check's status, counts and measurements for each run and attempt.
 {% if data.quality.enforcement %}
-# MAGIC Quarantine retains invalid values without target constraints or identity generation.
-# MAGIC Audit records use __dm8_dq_audit.
+# MAGIC - `{{ data.zone }}.{{ data.full_table_name }}_quarantine` stores rows routed to quarantine.
+# MAGIC   Its columns accept invalid values that the target might reject. The `__dm8_dq_audit` column records the violations and run details.
 {% endif %}
-{{ data.quality.overview | safe }}
 
 # COMMAND ----------
 

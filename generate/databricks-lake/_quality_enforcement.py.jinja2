@@ -1,14 +1,18 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Enforcement: evaluate input and route invalid rows
-# MAGIC Violations select a row action. The error rate is calculated separately from routing.
+# MAGIC ## Enforcement rules
+# MAGIC Run these rules on the prepared input before writing the target. For overlapping violations,
+# MAGIC the strictest action wins in this order: `fail`, `quarantine`, `drop`, `keep`.
+# MAGIC
+{{ data.quality.enforcement_overview | safe }}
 
 # COMMAND ----------
 
-quality_input_columns = {{ quality_input }}.columns
 quality_record_rules = {{ data.quality.enforcement_rules_literal | safe }}
-enforcement_checks = {{ data.quality.enforcement_checks_literal | safe }}
+
+enforcement_checks = [quality_runtime.native_check(rule) for rule in quality_record_rules]
+quality_input_columns = {{ quality_input }}.columns
 enforcement_metrics = []
 quality_checked_df = None
 quality_total_rows = 0
@@ -52,7 +56,8 @@ if enforcement_checks:
 
 # MAGIC %md
 # MAGIC ### Persist quarantine before writing the target
-# MAGIC The shared writer adds audit JSON and an idempotent Delta transaction identity.
+# MAGIC Store rows routed to quarantine with their violations and run details.
+# MAGIC If no rows are eligible for the target, save metrics and evaluate the configured limit before exiting.
 
 # COMMAND ----------
 

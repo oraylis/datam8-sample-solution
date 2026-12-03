@@ -17,9 +17,10 @@ fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
 SOURCE = """quality_rules = {'entityId': 1, 'target': 'core.Probe'}
-enforcement_checks = [
-    {'name': 'required', 'check': {'function': 'sql_expression', 'arguments': {'expression': 'Id > 0'}}}
+quality_record_rules = [
+    {'id': 'required', 'execution': 'enforcement', 'definition': {'type': 'sql', 'expression': 'Id > 0'}}
 ]
+enforcement_checks = [quality_runtime.native_check(rule) for rule in quality_record_rules]
 quality_engine.apply_checks_by_metadata(input_df, enforcement_checks)
 """
 

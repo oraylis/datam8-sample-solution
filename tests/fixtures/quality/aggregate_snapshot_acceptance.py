@@ -5,7 +5,6 @@ The accumulator/UDF instruments test input only; the model SQL and native DQX
 expression remain unchanged. No Delta tables or audit records are written.
 """
 
-import ast
 import json
 import sys
 import uuid
@@ -26,21 +25,8 @@ from fixture_support import notebook_source  # noqa: E402
 
 assert version("databricks-labs-dqx") == "0.17.2"
 path = root / "output/databricks/notebooks/020-Core/quality/MasterData/Customer/QualityProbe"
-tree = ast.parse(notebook_source(path))
-start = next(
-    i
-    for i, n in enumerate(tree.body)
-    if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "rule"
-)
-end = next(
-    i
-    for i in range(start, len(tree.body))
-    if isinstance(tree.body[i], ast.Expr)
-    and isinstance(tree.body[i].value, ast.Call)
-    and isinstance(tree.body[i].value.func, ast.Attribute)
-    and tree.body[i].value.func.attr == "append"
-)
-cell = ast.Module(body=tree.body[start : end + 1], type_ignores=[])
+source = notebook_source(path)
+cell = next(cell for cell in source.split("# COMMAND ----------") if "monitoring_sql =" in cell)
 evaluations = spark.sparkContext.accumulator(0)
 
 
@@ -56,12 +42,12 @@ source = spark.range(0, 1, numPartitions=1).select(
 source.createOrReplaceTempView(view)
 metrics = []
 namespace = {
-    "spark": spark,
     "quality_runtime": quality,
     "quality_engine": DQEngineCore(WorkspaceClient(), spark),
     "quality_query_args": {"dm8_target": "`" + view + "`"},
     "monitoring_metrics": metrics,
     "quality_context": {
+        "spark": spark,
         "entityId": 9001,
         "target": view,
         "runId": "snapshot",

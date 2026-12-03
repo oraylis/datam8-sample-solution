@@ -70,8 +70,13 @@ reports NO_DATA. An aggregate query must return exactly one row and exactly:
 - `checked_rows`: a nonnegative, non-NULL integer fitting BIGINT.
 - `measured_value`: a finite numeric value or NULL.
 
-The notebook collects at most two result rows in one SQL action. It validates this
-collected result and recreates a DataFrame from exactly those values for DQX.
+The notebook groups aggregate checks on the same entity by exact query text.
+Each section shows the model SQL, the rules that share its measurement, and each
+rule's status. Rule descriptions from the model appear alongside the relevant
+checks. The runtime binds `{target}` before executing the SQL and includes the
+original model query in each check's audit parameters. It collects at most two result rows in one SQL
+action per group, validates the result and recreates a DataFrame from exactly
+those values for DQX.
 The DQX action cannot re-execute the original query: measured value and status
 share the same result even for mutable sources or volatile SQL functions. The
 technical helper validates the collected shape, types and values, not SQL.
@@ -114,7 +119,9 @@ outputs preserve existing targets.
 
 The gate counts each row with at least one error once, regardless of its
 action. It fails strictly above the configured percentage after regular
-writes and metrics. The quality gate and the fail action use separate paths.
+writes and metrics. If every row is excluded, the gate still evaluates after
+metrics are written and reports that the target was not written. The
+quality gate and the fail action use separate paths.
 
 Only entities with enforcement checks receive a nullable quarantine table with
 `__dm8_dq_audit`, without target identity, NOT NULL or PK constraints. Every

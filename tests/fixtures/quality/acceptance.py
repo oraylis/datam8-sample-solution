@@ -140,7 +140,7 @@ expect_expression_failure(
     "NOT VALID SQL (",
     dict(params, job_run_id="technical-monitor"),
     expected_conditions=("PARSE_SYNTAX_ERROR",),
-    assignment="monitoring_checks",
+    assignment="aggregate_rules",
 )
 assert spark.table(f"{catalog}.quality.dqx_metrics").count() == metric_count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
@@ -180,7 +180,7 @@ for name, entity_id in [("QualityMonitorProbe", 9005), ("QualityRowsProbe", 9006
         "updated_fresh": "PASSED",
         "row_count": "PASSED",
     }
-    assert len(metrics) == len(other["quality"]["checks"])
+    assert len(metrics) == other["checkCount"]
     assert all(m.status == expected_status[m.check_id] for m in metrics)
     metric_count = spark.table(f"{catalog}.quality.dqx_metrics").count()
     dbutils.notebook.run(mon, 180, other_params)

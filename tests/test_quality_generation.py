@@ -12,7 +12,9 @@ from datam8_model.quality import Quality
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "generate/databricks-lake/__modules"))
-from quality_payloads import bind_monitoring_sql, native_check, notebook_quality, quality_ddl, sql_python_literal  # noqa: E402
+sys.path.insert(0, str(ROOT / "utils"))
+from QualityFramework import bind_monitoring_sql, native_check  # noqa: E402
+from quality_payloads import notebook_quality, quality_ddl, sql_python_literal  # noqa: E402
 
 
 def entity(quality):
@@ -65,24 +67,30 @@ class QualityGenerationTests(unittest.TestCase):
         value = json.loads((ROOT / "tests/fixtures/quality/QualityFunctionProbe.json").read_text())["quality"]
         before = copy.deepcopy(value)
         spec = notebook_quality(entity(value), "core.Example")
-        for key, rules in [
-            ("enforcement_checks_literal", [r for r in value["checks"] if r["execution"] == "enforcement"]),
-            ("row_checks_literal", [r for r in value["checks"] if r["execution"] == "monitoring" and "input" not in r]),
-        ]:
-            self.assertEqual(ast.literal_eval(spec[key]), [native_check(r) for r in rules])
+        enforcement = [r for r in value["checks"] if r["execution"] == "enforcement"]
+        self.assertEqual(ast.literal_eval(spec["enforcement_rules_literal"]), enforcement)
+        config = ast.literal_eval(spec["enforcement_context_literal"])
+        self.assertEqual(config["maxFailureRatePct"], value.get("maxFailureRatePct"))
+        self.assertNotIn("quality", config)
+        self.assertEqual(ast.literal_eval(spec["row_rules_literal"]), [
+            r for r in value["checks"] if r["execution"] == "monitoring" and "input" not in r
+        ])
         self.assertEqual(len(spec["monitoring_aggregates"]), 1)
         aggregate = next(r for r in value["checks"] if "input" in r)
-        self.assertEqual(
-            ast.literal_eval(spec["monitoring_aggregates"][0]["checks_literal"]), [native_check(aggregate)]
-        )
-        self.assertIn("json", spec["overview_enforcement"])
-        self.assertIn("sql", spec["overview_enforcement"])
+        group = spec["monitoring_aggregates"][0]
+        self.assertEqual(ast.literal_eval(group["sql_literal"]), aggregate["input"]["query"])
+        (rendered_rule,) = ast.literal_eval(group["rules_literal"])
+        self.assertNotIn("query", rendered_rule["input"])
+        rendered_rule["input"]["query"] = ast.literal_eval(group["sql_literal"])
+        self.assertEqual(rendered_rule, aggregate)
+        self.assertIn("Native DQX", spec["enforcement_overview"])
+        self.assertIn("(SQL,", spec["enforcement_overview"])
         self.assertEqual(value, before)
         value["checks"][1]["description"] = "Change the full configuration hash"
         changed = notebook_quality(entity(value), "core.Example")
         self.assertNotEqual(
-            ast.literal_eval(spec["config_literal"])["ruleSetHash"],
-            ast.literal_eval(changed["config_literal"])["ruleSetHash"],
+            ast.literal_eval(spec["enforcement_context_literal"])["ruleSetHash"],
+            ast.literal_eval(changed["enforcement_context_literal"])["ruleSetHash"],
         )
 
     def test_expressions_are_byte_for_byte_unchanged(self):
@@ -130,7 +138,9 @@ class QualityGenerationTests(unittest.TestCase):
         spec = notebook_quality(entity(value), "core.Example")
         self.assertEqual(spec, notebook_quality(entity(value), "core.Example"))
         self.assertEqual(len(spec["monitoring_aggregates"]), 3)
-        native = eval(spec["enforcement_checks_literal"], {"__builtins__": {}})
+        import ast
+
+        native = [native_check(rule) for rule in ast.literal_eval(spec["enforcement_rules_literal"])]
         self.assertEqual(
             [r["definition"]["expression"] for r in value["checks"][:3]],
             [r["check"]["arguments"]["expression"] for r in native],

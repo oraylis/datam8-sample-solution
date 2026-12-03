@@ -8,11 +8,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "utils"))
 from generation_checks import check_notebook_markdown_cells  # noqa: E402
 from bundle_assets import required_assets  # noqa: E402
 
@@ -35,6 +37,7 @@ class QualityNotebookTests(unittest.TestCase):
             (9009, "QualityNoneProbe", "none"),
             (9014, "QualityDisabledProbe", "disabled"),
             (9010, "QualityNoDmlProbe", "no_dml"),
+            (9019, "QualityGroupedProbe", "grouped"),
         ]:
             entity = json.loads(json.dumps(original))
             entity.update(id=number, name=name)
@@ -46,6 +49,19 @@ class QualityNotebookTests(unittest.TestCase):
                 entity["quality"]["checks"] = checks[:3]
             elif mode == "summary":
                 entity["quality"]["checks"] = checks[3:]
+            elif mode == "grouped":
+                checks.append({
+                    **checks[3],
+                    "id": "native_completeness",
+                    "description": "Check the *measured* value.\nSee <completeness>.",
+                    "severity": "info",
+                    "definition": {"type": "native", "format": "json", "value": {
+                        "check": {"function": "is_not_less_than", "arguments": {
+                            "column": "measured_value", "limit": 0.9,
+                        }},
+                    }},
+                    "input": {**checks[3]["input"], "onEmpty": "evaluate"},
+                })
             elif mode == "enforcement":
                 entity["quality"]["checks"] = checks[:3]
             elif mode == "none":
@@ -95,12 +111,13 @@ class QualityNotebookTests(unittest.TestCase):
         for phase in ("dml", "quality"):
             code = self.notebook(phase, "QualityFunctionProbe")
             tree = ast.parse(code)
+            rule_variables = {"quality_record_rules"} if phase == "dml" else {"row_rules", "aggregate_rules"}
             checks = [
                 ast.literal_eval(node.value)
                 for node in ast.walk(tree)
                 if isinstance(node, ast.Assign)
                 and any(
-                    isinstance(t, ast.Name) and t.id in ("enforcement_checks", "monitoring_checks")
+                    isinstance(t, ast.Name) and t.id in rule_variables
                     for t in node.targets
                 )
             ]
@@ -109,9 +126,12 @@ class QualityNotebookTests(unittest.TestCase):
                 for r in fixture["quality"]["checks"]
                 if r["execution"] == ("enforcement" if phase == "dml" else "monitoring")
             ]
-            self.assertCountEqual([r for group in checks for r in group], expected)
+            flattened = [r for group in checks for r in group]
+            self.assertCountEqual([native_check(rule) for rule in flattened], expected)
             self.assertIn("quality_engine.apply_checks_by_metadata", code)
             self.assertIn("validate_row_preserving_checks", code)
+            if phase == "quality":
+                self.assertIn("quality_runtime.evaluate_aggregate_monitoring", code)
             self.assertIn("is_unique" if phase == "dml" else "is_valid_email", code)
             check_notebook_markdown_cells(self.output)
         self.assertFalse(list(self.output.rglob("*quality*.yaml")))
@@ -136,6 +156,11 @@ class QualityNotebookTests(unittest.TestCase):
         self.assertIn(
             "CREATE TABLE IF NOT EXISTS `{catalog_name}`.`core`.`MasterData_Customer_QualityProbe_quarantine`", code
         )
+        self.assertIn("## Quality audit tables", code)
+        self.assertIn("stores each check's status, counts and measurements", code)
+        self.assertIn("stores rows routed to quarantine", code)
+        self.assertNotIn("id_required", code)
+        self.assertNotIn("email_completeness", code)
         self.assertIn("`__dm8_dq_audit` STRING", code)
         self.assertIn("CREATE SCHEMA IF NOT EXISTS", code)
         self.assertIn("quality.dqx_metrics (", code)
@@ -155,6 +180,11 @@ class QualityNotebookTests(unittest.TestCase):
     def test_enforcement_order_split_and_gate_are_visible(self):
         code = self.notebook("dml")
         self.assertIn("quality_engine.apply_checks_by_metadata", code)
+        self.assertIn("## Enforcement rules", code)
+        self.assertIn("`id_required` (SQL, Error). On violation: `quarantine`.", code)
+        self.assertIn("`email_present` (SQL, Warning). On violation: `keep`.", code)
+        self.assertEqual(code.count("Id IS NOT NULL"), 1)
+        self.assertNotIn("email_completeness", code)
         self.assertIn('quality_row_action <= quality_runtime.ACTION_PRIORITY["keep"]', code)
         self.assertIn("failure_rate_pct > max_failure_rate_pct", code)
         self.assertIn("SKIPPED_EMPTY_QUALITY_OUTPUT", code)
@@ -170,14 +200,55 @@ class QualityNotebookTests(unittest.TestCase):
         for removed in ["enforce(", "finish_enforcement(", "monitor(", "ensure_tables("]:
             self.assertNotIn("quality_runtime." + removed, code)
 
+    def test_gate_error_distinguishes_completed_and_skipped_target_write(self):
+        import QualityFramework as quality
+
+        tree = ast.parse(self.notebook("dml"))
+        gate = next(
+            node for node in tree.body
+            if isinstance(node, ast.Try) and any(
+                isinstance(child, ast.Attribute) and child.attr == "QualityThresholdExceeded"
+                for child in ast.walk(node)
+            )
+        )
+        code = compile(ast.Module(body=[gate], type_ignores=[]), "generated_quality_gate", "exec")
+        for written, message in (
+            (True, "Target write completed."),
+            (False, "No rows remained after enforcement. The target was not written."),
+        ):
+            with self.subTest(target_written=written):
+                signals = []
+                audits = []
+                namespace = {
+                    "quality_runtime": SimpleNamespace(
+                        write_metrics=lambda metrics, ctx: audits.append(metrics),
+                        QualityThresholdExceeded=quality.QualityThresholdExceeded,
+                    ),
+                    "enforcement_metrics": ["one metric"],
+                    "quality_context": {"attemptId": "7"},
+                    "quality_rules": {"maxFailureRatePct": 25},
+                    "quality_error_rows": 1,
+                    "quality_total_rows": 1,
+                    "quality_target_written": written,
+                    "quality_checked_df": None,
+                    "dbutils": SimpleNamespace(jobs=SimpleNamespace(
+                        taskValues=SimpleNamespace(set=lambda **signal: signals.append(signal)),
+                    )),
+                }
+                with self.assertRaises(quality.QualityThresholdExceeded) as error:
+                    exec(code, namespace)
+                self.assertEqual(str(error.exception), f"Quality error rate 100.00% exceeds 25%. {message}")
+                self.assertEqual(audits, [["one metric"]])
+                self.assertEqual(signals, [{"key": "quality_gate_after_write", "value": {"attempt": "7"}}] if written else [])
+
     def test_monitoring_contains_sql_dqx_statuses_and_no_framework_target_write(self):
         code = self.notebook("quality")
         for part in [
             "COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0)",
             "TIMESTAMPDIFF(MICROSECOND, MAX(Updated), CURRENT_TIMESTAMP)",
-            "IDENTIFIER(:dm8_target)",
-            "quality_engine.apply_checks_by_metadata",
-            '"NO_DATA"',
+            "FROM {target}",
+            "quality_runtime.evaluate_aggregate_monitoring",
+            'orderBy("check_id")',
             "display(monitoring_metric_df.select",
         ]:
             self.assertIn(part, code)
@@ -215,6 +286,8 @@ class QualityNotebookTests(unittest.TestCase):
                 self.assertIn("libraries", task)
 
     def test_gate_monitoring_is_attempt_guarded_and_depends_on_its_load(self):
+        from QualityFramework import native_check
+
         code = self.notebook("quality")
         self.assertLess(code.index("quality_upstream_result"), code.index("DQEngineCore"))
         self.assertIn('quality_gate_signal.get("attempt")', code)
@@ -224,9 +297,9 @@ class QualityNotebookTests(unittest.TestCase):
             n
             for n in ast.walk(ast.parse(native_code))
             if isinstance(n, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "enforcement_checks" for t in n.targets)
+            and any(isinstance(t, ast.Name) and t.id == "quality_record_rules" for t in n.targets)
         )
-        native = ast.literal_eval(assignment.value)
+        native = [native_check(rule) for rule in ast.literal_eval(assignment.value)]
         fixture = json.loads((ROOT / "tests/fixtures/quality/QualityNativeProbe.json").read_text())
         self.assertEqual(
             [r["check"]["arguments"]["expression"] for r in native],
@@ -343,52 +416,93 @@ class QualityNotebookTests(unittest.TestCase):
             code = (root / "output/databricks/notebooks/020-Core/dml/MasterData/Customer/QualityProbe.py").read_text()
             self.assertIn(repr(expression), code)
 
-    def test_aggregate_query_executes_once_and_dqx_uses_detached_values(self):
-        tree = ast.parse(self.notebook("quality"))
-        start = next(
-            i
-            for i, n in enumerate(tree.body)
-            if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "rule"
+    def test_shared_aggregate_query_renders_once_and_checks_use_same_detached_values(self):
+        import QualityFramework as quality
+
+        code = self.notebook("quality", "QualityGroupedProbe")
+        aggregate_cells = [
+            cell for cell in code.split("# COMMAND ----------") if "monitoring_sql =" in cell
+        ]
+        self.assertEqual(len(aggregate_cells), 3)
+        self.assertIn("## Aggregate measurement for email_completeness", code)
+        self.assertIn(r"Check the \*measured\* value. See &lt;completeness&gt;.", code)
+        self.assertIn("When no rows match: Report `NO_DATA`.", code)
+        self.assertIn("When no rows match: Evaluate the condition.", code)
+        cell = aggregate_cells[0]
+        self.assertIn("COUNT(Email)", cell)
+        self.assertIn("native_completeness", cell)
+        tree = ast.parse(code)
+        config = next(
+            ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "quality_rules"
         )
-        end = next(
-            i
-            for i in range(start, len(tree.body))
-            if isinstance(tree.body[i], ast.Expr)
-            and isinstance(tree.body[i].value, ast.Call)
-            and isinstance(tree.body[i].value.func, ast.Attribute)
-            and tree.body[i].value.func.attr == "append"
-        )
-        actions = []
-        original = SimpleNamespace(schema="aggregate-schema")
+        self.assertEqual(set(config), {"entityId", "ruleSetHash", "target", "checkCount"})
+        self.assertEqual(code.count("COUNT(Email)"), 1)
+        original = json.loads((self.root / "model/020-Core/MasterData/Customer/QualityGroupedProbe.json").read_text())
+        rules = {rule["id"]: rule for rule in original["quality"]["checks"]}
 
-        def take(limit):
-            actions.append("source query")
-            return [{"checked_rows": 1, "measured_value": len(actions)}]
+        for count, evaluated, statuses in [
+            (1, ["email_completeness", "native_completeness"], ["PASSED", "FAILED"]),
+            (0, ["native_completeness"], ["NO_DATA", "FAILED"]),
+        ]:
+            with self.subTest(count=count):
+                events = []
+                checked = []
+                measurement = {"checked_rows": count, "measured_value": 1 if count else None}
 
-        original.take = take
+                def take(limit):
+                    self.assertEqual(limit, 2)
+                    events.append("collect")
+                    return [measurement]
 
-        def detached(rows, schema):
-            self.assertEqual(schema, "aggregate-schema")
-            return SimpleNamespace(rows=rows)
+                original = SimpleNamespace(schema="aggregate-schema", take=take)
 
-        def native(df, checks):
-            self.assertIsNot(df, original)
-            self.assertEqual(df.rows, [{"checked_rows": 1, "measured_value": 1}])
-            return SimpleNamespace(take=lambda limit: [{"_errors": [], "_warnings": []}])
+                def sql(query, args):
+                    self.assertIn("COUNT(Email)", query)
+                    self.assertIn("FROM IDENTIFIER(:dm8_target)", query)
+                    self.assertEqual(args, {"dm8_target": "test_target"})
+                    events.append("query")
+                    return original
 
-        metrics = []
-        namespace = {
-            "spark": SimpleNamespace(sql=lambda *a, **kw: original, createDataFrame=detached),
-            "quality_query_args": {},
-            "quality_context": {},
-            "monitoring_metrics": metrics,
-            "quality_engine": SimpleNamespace(apply_checks_by_metadata=native),
-            "quality_runtime": SimpleNamespace(
-                validate_aggregate_result=lambda schema, rows: rows[0],
-                validate_row_preserving_checks=lambda checks: None,
-                metric=lambda rule, ctx, mode, count, failed, value, status: (value, status),
-            ),
-        }
-        exec(compile(ast.Module(body=tree.body[start : end + 1], type_ignores=[]), "aggregate", "exec"), namespace)
-        self.assertEqual(actions, ["source query"])
-        self.assertEqual(metrics, [(1, "PASSED")])
+                def detached(rows, schema):
+                    self.assertEqual(schema, original.schema)
+                    self.assertEqual(rows, [measurement])
+                    events.append("detach")
+                    return SimpleNamespace(rows=rows)
+
+                def native(df, checks):
+                    self.assertIsNot(df, original)
+                    self.assertEqual(df.rows, [measurement])
+                    self.assertEqual(len(checks), 1)
+                    name = checks[0]["name"]
+                    checked.append(name)
+                    failures = [{"skipped": False}] if name == "native_completeness" else []
+                    return SimpleNamespace(take=lambda limit: [{"_errors": [], "_warnings": failures}])
+
+                spark = SimpleNamespace(sql=sql, createDataFrame=detached)
+                metrics = []
+                namespace = {
+                    "quality_query_args": {"dm8_target": "test_target"},
+                    "quality_context": quality.context(spark, "test_target", config),
+                    "monitoring_metrics": metrics,
+                    "quality_engine": SimpleNamespace(apply_checks_by_metadata=native),
+                    "quality_runtime": quality,
+                }
+                with (
+                    patch.object(quality, "validate_aggregate_result", side_effect=lambda schema, rows: rows[0]),
+                    patch.object(quality, "validate_row_preserving_checks"),
+                ):
+                    exec(compile(cell, "aggregate", "exec"), namespace)
+                self.assertEqual(events, ["query", "collect", "detach"])
+                self.assertEqual(checked, evaluated)
+                self.assertEqual(
+                    [(item["check_id"], item["status"]) for item in metrics],
+                    list(zip(["email_completeness", "native_completeness"], statuses)),
+                )
+                for item in metrics:
+                    self.assertEqual(item["checked_rows"], count)
+                    self.assertEqual(item["measured_value"], measurement["measured_value"])
+                    self.assertIsNone(item["failed_rows"])
+                    self.assertEqual(json.loads(item["parameters"]), rules[item["check_id"]])

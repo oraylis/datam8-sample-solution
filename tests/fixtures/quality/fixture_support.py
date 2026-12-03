@@ -109,7 +109,7 @@ def _probe_source(probe):
 
 
 def expect_expression_failure(
-    dbutils, spark, path, expression, params, *, expected_conditions, assignment="enforcement_checks"
+    dbutils, spark, path, expression, params, *, expected_conditions, assignment="quality_record_rules"
 ):
     """Require a specific native SQL error/skip and unchanged target and audit tables.
 
@@ -129,10 +129,15 @@ def expect_expression_failure(
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == assignment for t in n.targets)
     )
     checks = ast.literal_eval(node.value)
-    checks[0]["check"]["arguments"]["expression"] = expression
+    if assignment in ("aggregate_rules", "quality_record_rules"):
+        checks[0]["definition"]["expression"] = expression
+        check_id = checks[0]["id"]
+    else:
+        checks[0]["check"]["arguments"]["expression"] = expression
+        check_id = checks[0]["name"]
     probe = {
         "nonce": uuid.uuid4().hex,
-        "check_id": checks[0]["name"],
+        "check_id": check_id,
         "expression": expression,
         "conditions": tuple(expected_conditions),
         "skip_message": "Check evaluation skipped due to invalid sql expression: '" + expression + "'",

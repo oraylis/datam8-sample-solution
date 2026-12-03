@@ -1,4 +1,4 @@
-"""Technical quality validation and audit I/O; execution stays in notebooks.
+"""Shared quality evaluation, validation and audit I/O for generated notebooks.
 
 DQX is needed only when quality-enabled artifacts execute. No cloud I/O occurs
 at import time. Target writes remain owned by generated DML notebooks.
@@ -11,6 +11,7 @@ import math
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from typing import Any
 
 
 class QualityThresholdExceeded(RuntimeError):
@@ -24,9 +25,13 @@ class QualityViolationFailed(RuntimeError):
 ACTION_PRIORITY = {"keep": 1, "drop": 2, "quarantine": 3, "fail": 4}
 
 
-def violation_priority(rule):
+def violation_action(rule):
     default = "quarantine" if rule.get("severity", "error") == "error" else "keep"
-    return ACTION_PRIORITY[rule.get("onViolation", default)]
+    return rule.get("onViolation", default)
+
+
+def violation_priority(rule):
+    return ACTION_PRIORITY[violation_action(rule)]
 
 
 def context(spark, target_table, spec, job_run_id="", attempt_id=""):
@@ -67,6 +72,133 @@ def validate_aggregate_result(schema, rows):
     if measured is not None and not math.isfinite(float(measured)):
         raise ValueError("measured_value must be finite or NULL")
     return {"checked_rows": int(count), "measured_value": measured}
+
+
+def bind_monitoring_sql(sql: str) -> str:
+    """Bind placeholders outside quotes/comments; leave every other byte alone.
+
+    This scanner does not parse or validate SQL. IDENTIFIER parameters keep model
+    target binding separate from SQL text. Quoted tokens, escaped/doubled quotes,
+    line comments and nested block comments are copied verbatim.
+    """
+    parts = []
+    index = 0
+    while index < len(sql):
+        start = index
+        if sql[index] in ("'", '"', "`"):
+            quote = sql[index]
+            raw = (
+                index > 0
+                and sql[index - 1] in "rR"
+                and (index < 2 or not (sql[index - 2].isalnum() or sql[index - 2] == "_"))
+            )
+            backslash_escape = quote != "`" and not raw
+            delimiter = quote * 3 if quote != "`" and sql.startswith(quote * 3, index) else quote
+            index += len(delimiter)
+            while index < len(sql):
+                if backslash_escape and sql[index] == "\\":
+                    index += 2
+                elif sql.startswith(delimiter, index):
+                    index += len(delimiter)
+                    if len(delimiter) == 1 and sql.startswith(delimiter, index):
+                        index += 1
+                    else:
+                        break
+                else:
+                    index += 1
+        elif sql.startswith("--", index):
+            while index < len(sql) and sql[index] not in "\r\n":
+                index += 1
+        elif sql.startswith("/*", index):
+            index += 2
+            depth = 1
+            while index < len(sql) and depth:
+                if sql.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif sql.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+        elif sql.startswith("{target}", index):
+            parts.append("IDENTIFIER(:dm8_target)")
+            index += len("{target}")
+            continue
+        else:
+            index += 1
+        parts.append(sql[start:index])
+    return "".join(parts)
+
+
+def native_check(rule: dict[str, Any]) -> dict[str, Any]:
+    definition = rule["definition"]
+    name = rule["id"]
+    criticality = "error" if rule.get("severity", "error") == "error" else "warn"
+    if definition["type"] == "sql":
+        arguments = {"expression": definition["expression"]}
+        if "description" in rule:
+            arguments["msg"] = rule["description"]
+        value = {"check": {"function": "sql_expression", "arguments": arguments}}
+    else:
+        if definition["format"] != "json" or not isinstance(definition["value"], dict):
+            raise ValueError("DQX requires one native JSON rule object")
+        value = definition["value"]
+        check = value.get("check")
+        if not isinstance(check, dict) or not isinstance(check.get("function"), str) or not check["function"].strip():
+            raise ValueError("Native DQX rules require a check object with a function name")
+        columns = check.get("for_each_column")
+        if columns is not None and (not isinstance(columns, list) or len(columns) > 1):
+            raise ValueError("for_each_column must not expand a DataM8 check into multiple DQX rules")
+        for field, expected in (("name", name), ("criticality", criticality)):
+            if field in value and value[field] != expected:
+                raise ValueError(f"Native DQX {field} conflicts with DataM8 ({expected!r})")
+    return {**value, "name": name, "criticality": criticality}
+
+
+def evaluate_aggregate_monitoring(sql, query_args, rules, ctx, engine):
+    """Run one aggregate query and evaluate each check against the same collected row."""
+    spark = ctx["spark"]
+    check_ids = ", ".join(rule["id"] for rule in rules)
+    try:
+        query_df = spark.sql(bind_monitoring_sql(sql), args=query_args)
+        schema = query_df.schema
+        rows = query_df.take(2)
+        measurement = validate_aggregate_result(schema, rows)
+    except Exception as error:
+        error.add_note(f"Aggregate monitoring query for [{check_ids}]")
+        raise
+
+    metrics = []
+    measurement_df = None
+    checked_rows = measurement["checked_rows"]
+    for rule in rules:
+        # Keep the authored query in the audit record for each check.
+        rule = {**rule, "input": {**rule["input"], "query": sql}}
+        if checked_rows == 0 and rule["input"].get("onEmpty", "evaluate") == "no_data":
+            status = "NO_DATA"
+        else:
+            try:
+                # Detach DQX evaluation from the original SQL and keep Spark's result types.
+                if measurement_df is None:
+                    measurement_df = spark.createDataFrame(rows, schema=schema)
+                status = _evaluate_aggregate_check(measurement_df, native_check(rule), engine)
+            except Exception as error:
+                error.add_note(f"Aggregate monitoring check {rule['id']}")
+                raise
+        metrics.append(metric(rule, ctx, "monitoring", checked_rows, None, measurement["measured_value"], status))
+    return metrics
+
+
+def _evaluate_aggregate_check(measurement_df, check, engine):
+    validate_row_preserving_checks([check])
+    results = engine.apply_checks_by_metadata(measurement_df, [check]).take(2)
+    if len(results) != 1:
+        raise ValueError("DQX must preserve the single aggregate result row")
+    failures = (results[0]["_errors"] or []) + (results[0]["_warnings"] or [])
+    if any(failure["skipped"] for failure in failures):
+        raise ValueError("DQX skipped a monitoring check; refusing a partial evaluation")
+    return "FAILED" if failures else "PASSED"
 
 
 def validate_target_columns(schema):

@@ -1,7 +1,9 @@
 # MAGIC %md
-# MAGIC ## {{ quality_mode | title }} configuration and execution context
-# MAGIC Rules are generated from the model; native DQX rules and audit metadata appear directly below.
-{{ data.quality["overview_" + quality_mode] | safe }}
+# MAGIC ## Target and run details
+# MAGIC Resolve the target in the selected catalog and identify this run in the metrics table.
+{% if quality_mode == 'enforcement' %}
+# MAGIC The failure rate limit, when configured, applies to rows with at least one error.
+{% endif %}
 
 # COMMAND ----------
 
@@ -17,7 +19,7 @@ quality_root = next(
 sys.path.insert(0, str(quality_root / "utils"))
 import QualityFramework as quality_runtime
 
-quality_rules = {{ data.quality.config_literal | safe }}
+quality_rules = {{ data.quality[quality_mode + "_context_literal"] | safe }}
 dbutils.widgets.text("quality_attempt_id", "0")
 quality_target = catalog_name + "." + quality_rules["target"]
 quality_context = quality_runtime.context(
@@ -31,8 +33,10 @@ quality_query_args = {
 {% endif %}
 print({
     "target": quality_target,
-{% if data.quality.enforcement %}
+    "{{ quality_mode }}_checks": quality_rules["checkCount"],
+{% if quality_mode == 'enforcement' and data.quality.enforcement %}
     "quarantine": quality_target + "_quarantine",
+    "max_failure_rate_pct": quality_rules["maxFailureRatePct"],
 {% endif %}
     "metrics": catalog_name + ".quality.dqx_metrics", "run": quality_context["runId"],
     "attempt": quality_context["attemptId"], "rule_set_hash": quality_context["ruleSetHash"],

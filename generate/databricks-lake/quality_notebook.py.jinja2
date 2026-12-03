@@ -1,7 +1,8 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # Quality monitoring for {{ data.entity_name }}
-# MAGIC Evaluate the complete committed target. Violations are recorded; technical errors fail this task.
+# MAGIC Evaluate the written target and record a result per check. A rule violation is recorded as `FAILED`.
+# MAGIC Execution errors such as invalid SQL fail the task.
 
 # COMMAND ----------
 
@@ -46,8 +47,11 @@ if quality_upstream_task and quality_upstream_result != "success":
 {% set quality_mode = 'monitoring' %}
 {% include '_quality_init.py.jinja2' %}
 # MAGIC %md
-# MAGIC ## Read the committed target
-# MAGIC The framework writes metrics; model SQL executes with this task's permissions.
+# MAGIC ## Prepare the target
+# MAGIC Check that the target schema leaves DQX's result columns available.
+{% if data.quality.monitoring_aggregates %}
+# MAGIC Aggregate queries can refer to this table as `{target}`. The runtime binds it to the selected catalog.
+{% endif %}
 
 # COMMAND ----------
 
@@ -58,66 +62,64 @@ monitoring_metrics = []
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Row monitoring on the complete target
-# MAGIC SQL and native definitions run through the DQX adapter.
+# MAGIC ## Row checks
+# MAGIC Apply these rules to every row in the target. For each check, record how many rows failed.
+# MAGIC
+{{ data.quality.row_overview | safe }}
 
 # COMMAND ----------
 
-monitoring_checks = {{ data.quality.row_checks_literal | safe }}
-quality_record_rules = {{ data.quality.row_rules_literal | safe }}
-quality_runtime.validate_row_preserving_checks(monitoring_checks)
-monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, monitoring_checks)
+row_rules = {{ data.quality.row_rules_literal | safe }}
+
+row_checks = [quality_runtime.native_check(rule) for rule in row_rules]
+quality_record_rules = row_rules
+quality_runtime.validate_row_preserving_checks(row_checks)
+monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, row_checks)
 {% set quality_record_df = 'monitoring_checked_df' %}
 {% set quality_metrics = 'monitoring_metrics' %}
 {% set quality_execution = 'monitoring' %}
 {% include '_quality_records.py.jinja2' %}
+for result in monitoring_metrics:
+    print(
+        f"{result['check_id']}: {result['status']} "
+        f"(checked_rows={result['checked_rows']}, failed_rows={result['failed_rows']})"
+    )
 {% endif %}
 {% for aggregate in data.quality.monitoring_aggregates %}
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Aggregate monitoring query
-# MAGIC Only model table placeholders are bound. SQL and check definitions are otherwise unchanged.
+# MAGIC ## Aggregate measurement for {{ aggregate.title }}
+# MAGIC Run the query once to obtain `checked_rows` and `measured_value`. Each check below evaluates that result.
+# MAGIC
+{{ aggregate.overview | safe }}
 
 # COMMAND ----------
 
-rule = {{ aggregate.rule_literal | safe }}
-monitoring_checks = {{ aggregate.checks_literal | safe }}
 monitoring_sql = {{ aggregate.sql_literal | safe }}
-print(monitoring_sql)
-monitoring_input_df = spark.sql(monitoring_sql, args=quality_query_args)
-# Execute the model query once; validate and evaluate exactly these collected values.
-monitoring_schema = monitoring_input_df.schema
-monitoring_rows = monitoring_input_df.take(2)
-monitoring_value = quality_runtime.validate_aggregate_result(monitoring_schema, monitoring_rows)
-monitoring_input_df = spark.createDataFrame(monitoring_rows, schema=monitoring_schema)
-# no_data skips business evaluation after validating the result's shape and values.
-if monitoring_value["checked_rows"] == 0 and rule["input"].get("onEmpty", "evaluate") == "no_data":
-    monitoring_status = "NO_DATA"
-else:
-    quality_runtime.validate_row_preserving_checks(monitoring_checks)
-    monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_input_df, monitoring_checks)
-    monitoring_results = monitoring_checked_df.take(2)
-    if len(monitoring_results) != 1:
-        raise ValueError("DQX must preserve the single aggregate result row")
-    monitoring_result = monitoring_results[0]
-    monitoring_failures = (monitoring_result["_errors"] or []) + (monitoring_result["_warnings"] or [])
-    if any(failure["skipped"] for failure in monitoring_failures):
-        raise ValueError("DQX skipped a monitoring check; refusing a partial evaluation")
-    monitoring_status = "FAILED" if monitoring_failures else "PASSED"
-monitoring_metrics.append(quality_runtime.metric(
-    rule, quality_context, "monitoring", monitoring_value["checked_rows"], None,
-    monitoring_value["measured_value"], monitoring_status,
-))
+aggregate_rules = {{ aggregate.rules_literal | safe }}
+
+query_metrics = quality_runtime.evaluate_aggregate_monitoring(
+    monitoring_sql, quality_query_args, aggregate_rules, quality_context, quality_engine,
+)
+monitoring_metrics.extend(query_metrics)
+
+measurement = query_metrics[0]
+print(f"checked_rows={measurement['checked_rows']}, measured_value={measurement['measured_value']}")
+for result in query_metrics:
+    print(f"{result['check_id']}: {result['status']} (severity={result['severity']})")
 {% endfor %}
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Persist and display monitoring results
-# MAGIC Only the central metrics table is written. Replaying the same run/attempt does not append duplicate metrics.
+# MAGIC ## Save and review results
+# MAGIC Write one metric per check to the catalog's `quality.dqx_metrics` table.
+# MAGIC Reusing the same run ID and attempt ID keeps a retry from appending duplicate metrics.
 
 # COMMAND ----------
 
 monitoring_metric_df = quality_runtime.write_metrics(monitoring_metrics, quality_context)
 if monitoring_metric_df is not None:
-    display(monitoring_metric_df.select("check_id", "severity", "checked_rows", "failed_rows", "measured_value", "status"))
+    display(monitoring_metric_df.select(
+        "check_id", "severity", "checked_rows", "failed_rows", "measured_value", "status",
+    ).orderBy("check_id"))

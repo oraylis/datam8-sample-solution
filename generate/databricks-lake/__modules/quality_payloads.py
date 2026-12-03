@@ -4,96 +4,64 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from html import escape
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 from typing import Any
 
 from datam8.errors import Datam8ValidationError
 from datam8.quality import validate_quality_value
 
 
+# Load the same adapter the notebooks deploy, regardless of the CLI working directory.
+_runtime_path = Path(__file__).resolve().parents[3] / "utils" / "QualityFramework.py"
+_runtime_spec = spec_from_file_location("dm8_solution_quality", _runtime_path)
+assert _runtime_spec is not None and _runtime_spec.loader is not None
+_runtime = module_from_spec(_runtime_spec)
+_runtime_spec.loader.exec_module(_runtime)
+native_check = _runtime.native_check
+
+
+def _python_literal(value: Any, depth: int = 0) -> str:
+    """Render inline notebook data with standard block indentation."""
+    indent = "    " * depth
+    child = indent + "    "
+    if isinstance(value, dict) and value:
+        if depth and all(not isinstance(item, (dict, list)) for item in value.values()):
+            inline = repr(value)
+            if len(child) + len(inline) <= 80:
+                return inline
+        items = [f"{child}{key!r}: {_python_literal(item, depth + 1)}," for key, item in value.items()]
+        return "{\n" + "\n".join(items) + f"\n{indent}" + "}"
+    if isinstance(value, list) and value and any(isinstance(item, (dict, list)) for item in value):
+        items = [f"{child}{_python_literal(item, depth + 1)}," for item in value]
+        return "[\n" + "\n".join(items) + f"\n{indent}]"
+    return repr(value)
+
+
+def _rule_overview(rules: list[dict[str, Any]]) -> str:
+    lines = []
+    for rule in rules:
+        definition_type = "SQL" if rule["definition"]["type"] == "sql" else "Native DQX"
+        severity = rule.get("severity", "error").title()
+        line = f"# MAGIC - `{rule['id']}` ({definition_type}, {severity})"
+        if rule["execution"] == "enforcement":
+            line += f". On violation: `{_runtime.violation_action(rule)}`."
+        elif "input" in rule:
+            mode = rule["input"].get("onEmpty", "evaluate")
+            behavior = "Report `NO_DATA`" if mode == "no_data" else "Evaluate the condition"
+            line += f". When no rows match: {behavior}."
+        if rule.get("description"):
+            description = " ".join(rule["description"].split())
+            description = re.sub(r"([\\`*_|\[\]~])", r"\\\1", escape(description, quote=False))
+            line += (" " if line.endswith(".") else ". ") + description
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def quoted(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
-
-
-def bind_monitoring_sql(sql: str) -> str:
-    """Bind placeholders outside quotes/comments; leave every other byte alone.
-
-    This scanner does not parse or validate SQL. IDENTIFIER parameters keep model
-    target binding separate from SQL text. Quoted tokens, escaped/doubled quotes,
-    line comments and nested block comments are copied verbatim.
-    """
-    parts = []
-    index = 0
-    while index < len(sql):
-        start = index
-        if sql[index] in ("'", '"', "`"):
-            quote = sql[index]
-            raw = (
-                index > 0
-                and sql[index - 1] in "rR"
-                and (index < 2 or not (sql[index - 2].isalnum() or sql[index - 2] == "_"))
-            )
-            backslash_escape = quote != "`" and not raw
-            delimiter = quote * 3 if quote != "`" and sql.startswith(quote * 3, index) else quote
-            index += len(delimiter)
-            while index < len(sql):
-                if backslash_escape and sql[index] == "\\":
-                    index += 2
-                elif sql.startswith(delimiter, index):
-                    index += len(delimiter)
-                    if len(delimiter) == 1 and sql.startswith(delimiter, index):
-                        index += 1
-                    else:
-                        break
-                else:
-                    index += 1
-        elif sql.startswith("--", index):
-            while index < len(sql) and sql[index] not in "\r\n":
-                index += 1
-        elif sql.startswith("/*", index):
-            index += 2
-            depth = 1
-            while index < len(sql) and depth:
-                if sql.startswith("/*", index):
-                    depth += 1
-                    index += 2
-                elif sql.startswith("*/", index):
-                    depth -= 1
-                    index += 2
-                else:
-                    index += 1
-        elif sql.startswith("{target}", index):
-            parts.append("IDENTIFIER(:dm8_target)")
-            index += len("{target}")
-            continue
-        else:
-            index += 1
-        parts.append(sql[start:index])
-    return "".join(parts)
-
-
-def native_check(rule: dict[str, Any]) -> dict[str, Any]:
-    definition = rule["definition"]
-    name = rule["id"]
-    criticality = "error" if rule.get("severity", "error") == "error" else "warn"
-    if definition["type"] == "sql":
-        arguments = {"expression": definition["expression"]}
-        if "description" in rule:
-            arguments["msg"] = rule["description"]
-        value = {"check": {"function": "sql_expression", "arguments": arguments}}
-    else:
-        if definition["format"] != "json" or not isinstance(definition["value"], dict):
-            raise ValueError("DQX requires one native JSON rule object")
-        value = definition["value"]
-        check = value.get("check")
-        if not isinstance(check, dict) or not isinstance(check.get("function"), str) or not check["function"].strip():
-            raise ValueError("Native DQX rules require a check object with a function name")
-        columns = check.get("for_each_column")
-        if columns is not None and (not isinstance(columns, list) or len(columns) > 1):
-            raise ValueError("for_each_column must not expand a DataM8 check into multiple DQX rules")
-        for field, expected in (("name", name), ("criticality", criticality)):
-            if field in value and value[field] != expected:
-                raise ValueError(f"Native DQX {field} conflicts with DataM8 ({expected!r})")
-    return {**value, "name": name, "criticality": criticality}
 
 
 def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
@@ -107,47 +75,46 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
         return None
     enforcement = [r for r in checks if r["execution"] == "enforcement"]
     rows = [r for r in checks if r["execution"] == "monitoring" and "input" not in r]
-    native = {}
-    aggregates = []
+    aggregate_rules_by_query: dict[str, list[dict[str, Any]]] = {}
     for rule in checks:
         try:
-            native[rule["id"]] = native_check(rule)
+            native_check(rule)
         except ValueError as error:
             raise Datam8ValidationError(
                 message=f"Entity {entity.id} quality check {rule['id']}: {error}",
                 details={"entityId": entity.id, "checkId": rule["id"], "field": "definition"},
             ) from error
         if "input" in rule:
-            aggregates.append(
-                {
-                    "rule_literal": repr(rule),
-                    "checks_literal": repr([native[rule["id"]]]),
-                    "sql_literal": sql_python_literal(bind_monitoring_sql(rule["input"]["query"])),
-                }
-            )
+            query = rule["input"]["query"]
+            aggregate_rules_by_query.setdefault(query, []).append(rule)
     digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    spec = {
-        "config_literal": repr({"entityId": entity.id, "ruleSetHash": digest, "target": target, "quality": value}),
+    context = {"entityId": entity.id, "ruleSetHash": digest, "target": target}
+    return {
+        "monitoring_context_literal": _python_literal({**context, "checkCount": len(checks) - len(enforcement)}),
+        "enforcement_context_literal": _python_literal({
+            **context,
+            "checkCount": len(enforcement),
+            "maxFailureRatePct": value.get("maxFailureRatePct"),
+        }),
         "enforcement": enforcement,
-        "enforcement_rules_literal": repr(enforcement),
-        "enforcement_checks_literal": repr([native[r["id"]] for r in enforcement]),
+        "enforcement_rules_literal": _python_literal(enforcement),
+        "enforcement_overview": _rule_overview(enforcement),
         "monitoring_rows": rows,
-        "row_rules_literal": repr(rows),
-        "row_checks_literal": repr([native[r["id"]] for r in rows]),
-        "monitoring_aggregates": aggregates,
+        "row_rules_literal": _python_literal(rows),
+        "row_overview": _rule_overview(rows),
+        "monitoring_aggregates": [
+            {
+                "title": query_rules[0]["id"],
+                "overview": _rule_overview(query_rules),
+                "rules_literal": _python_literal([
+                    {**rule, "input": {key: item for key, item in rule["input"].items() if key != "query"}}
+                    for rule in query_rules
+                ]),
+                "sql_literal": sql_python_literal(query),
+            }
+            for query, query_rules in aggregate_rules_by_query.items()
+        ],
     }
-    heading = ["| ID | Execution | Severity | Definition | On empty |", "| --- | --- | --- | --- | --- |"]
-    for mode in ("enforcement", "monitoring", "all"):
-        lines = heading + [
-            f"| {r['id']} | {r['execution']} | {r.get('severity', 'error')} | "
-            f"{r['definition'].get('format', 'sql')} | "
-            f"{r['input'].get('onEmpty', 'evaluate') if 'input' in r else 'NO_DATA'} |"
-            for r in checks
-            if mode == "all" or r["execution"] == mode
-        ]
-        key = "overview" if mode == "all" else "overview_" + mode
-        spec[key] = "\n".join("# MAGIC " + line for line in lines)
-    return spec
 
 
 def quality_ddl(columns: list[dict], zone: str, table: str, *, enforcement: bool = True) -> dict[str, str]:
