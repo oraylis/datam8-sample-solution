@@ -1,5 +1,5 @@
 # Databricks notebook source
-"""Opt-in acceptance of generated SQL expressions, windows and aggregate checks."""
+"""Opt-in acceptance of generated SQL expressions, windows and custom SQL input."""
 
 from importlib.metadata import version
 import json
@@ -17,9 +17,6 @@ for key in ("catalog_name", "owner", "workspace_root"):
 catalog = dbutils.widgets.get("catalog_name")
 assert catalog.startswith("dm8_quality_test_"), "Use an isolated quality test catalog"
 root = Path(dbutils.widgets.get("workspace_root"))
-sys.path.insert(0, str(root / "utils"))
-import QualityFramework as quality  # noqa: E402
-
 sys.path.insert(0, str(root / "tests/fixtures/quality"))
 from fixture_support import notebook_configuration, expect_expression_failure  # noqa: E402
 
@@ -78,6 +75,8 @@ assert main["native_required"]["failed_rows"] == 1  # one compound SQL rule
 assert main["native_email"]["failed_rows"] == 2 and main["native_email"]["severity"] == "warning"
 assert main["native_unique_target"]["status"] == "PASSED"
 assert main["native_allowed_summary"]["status"] == "FAILED"
+assert main["native_allowed_summary"]["checked_rows"] == 3
+assert main["native_allowed_summary"]["failed_rows"] == 1
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
 dbutils.notebook.run(paths["quality"], 180, params)
 assert len(metrics(run_id)) == 6  # replaying the same audit identity is idempotent
@@ -162,31 +161,6 @@ for name, expression, expected in [
     assert failures == expected, (name, failures)
     null_results[name] = failures
 
-# Fixed aggregate result schema and values fail technically before metric persistence.
-invalid_results = [
-    spark.createDataFrame([], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(1, 1.0), (2, 2.0)], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(1.0, 1.0)], "checked_rows DOUBLE, measured_value DOUBLE"),
-    spark.createDataFrame([(None, 1.0)], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(-1, 1.0)], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(1, "value")], "checked_rows LONG, measured_value STRING"),
-    spark.createDataFrame([(1, float("nan"))], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(1, float("inf"))], "checked_rows LONG, measured_value DOUBLE"),
-    spark.createDataFrame([(1, 1.0, 1)], "checked_rows LONG, measured_value DOUBLE, extra INT"),
-    spark.createDataFrame([(1, 1.0)], "wrong LONG, measured_value DOUBLE"),
-    spark.sql("SELECT CAST('9223372036854775808' AS DECIMAL(20,0)) AS checked_rows, 1.0 AS measured_value"),
-]
-for invalid_result in invalid_results:
-    try:
-        quality.validate_aggregate_result(invalid_result.schema, invalid_result.take(2))
-        raise AssertionError("Invalid aggregate result was accepted")
-    except ValueError:
-        pass
-empty_measurement = spark.createDataFrame([(0, None)], "checked_rows LONG, measured_value DOUBLE")
-assert quality.validate_aggregate_result(empty_measurement.schema, empty_measurement.take(2)) == {
-    "checked_rows": 0,
-    "measured_value": None,
-}
 assert spark.table(catalog + ".quality.dqx_metrics").count() == count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
 
@@ -203,7 +177,6 @@ dbutils.notebook.exit(
             "filtered_list": True,
             "dataset_enforcement": True,
             "reference_monitoring": True,
-            "invalid_aggregate_results": len(invalid_results),
             "warnings_preserved": True,
             "empty_input": True,
             "technical_failures": len(invalid),

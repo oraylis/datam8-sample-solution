@@ -96,20 +96,22 @@ main = metrics(run_id)
 assert len(main) == 9
 assert main["email_valid"]["status"] == "FAILED" and main["email_valid"]["failed_rows"] == 1
 assert main["amount_range"]["status"] == "PASSED"
-assert main["email_completeness"]["measured_value"] == 1.0
-assert main["email_completeness"]["failed_rows"] is None
+assert main["email_completeness"]["measured_value"] == 0.0
+assert main["email_completeness"]["failed_rows"] == 0
 assert target_version() == before
 dbutils.notebook.run(paths["quality"], 180, params)
 assert len(metrics(run_id)) == 9
 
-# A NULL email on an otherwise valid row fails aggregate completeness via DQX.
+# A NULL email on an otherwise valid row fails the native check on the query result.
 input_rows([(1, 10.0, None, now)])
 dbutils.notebook.run(paths["dml"], 180, dict(params, job_run_id=run_id + "-incomplete"))
 before = target_version()
 dbutils.notebook.run(paths["quality"], 180, dict(params, job_run_id=run_id + "-incomplete"))
 incomplete = metrics(run_id + "-incomplete")
 assert incomplete["email_completeness"]["status"] == "FAILED"
-assert incomplete["email_completeness"]["measured_value"] == 0.0
+assert incomplete["email_completeness"]["checked_rows"] == 1
+assert incomplete["email_completeness"]["failed_rows"] == 1
+assert incomplete["email_completeness"]["measured_value"] == 1.0
 assert target_version() == before
 
 # Identical duplicates retain both physical copies and fail both key variants.

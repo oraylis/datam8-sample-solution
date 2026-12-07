@@ -50,7 +50,7 @@ acceptance notebooks under `tests/fixtures/quality/` require an explicitly selec
 isolated catalog and classic cluster; they are not run by routine local tests.
 The [native fixture](../tests/fixtures/quality/QualityFunctionProbe.json) and
 [operator-run acceptance notebook](../tests/fixtures/quality/function_acceptance.py)
-cover mixed SQL/native enforcement, row/aggregate monitoring, simple/composite
+cover mixed SQL/native enforcement, target and custom SQL monitoring, simple/composite
 uniqueness, empty data, warnings, quarantine, the quality gate and idempotent
 metrics using DQX 0.17.2. Cloud execution is a separate operator step.
 In a disposable solution copy, put `QualityFunctionProbe.json` and its shared

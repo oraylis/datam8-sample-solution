@@ -215,18 +215,16 @@
           "format": "json",
           "value": {
             "check": {
-              "function": "is_not_less_than",
+              "function": "is_not_null",
               "arguments": {
-                "column": "measured_value",
-                "limit": 0.95,
-                "allow_nulls": false
+                "column": "contact_email"
               }
             }
           }
         },
         "input": {
           "type": "sql",
-          "query": "SELECT COUNT(*) AS checked_rows, COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target}",
+          "query": "SELECT Id, Email AS contact_email FROM {target}",
           "onEmpty": "no_data"
         }
       }

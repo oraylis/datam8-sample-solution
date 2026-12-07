@@ -75,14 +75,14 @@ class QualityGenerationTests(unittest.TestCase):
         self.assertEqual(ast.literal_eval(spec["row_rules_literal"]), [
             r for r in value["checks"] if r["execution"] == "monitoring" and "input" not in r
         ])
-        self.assertEqual(len(spec["monitoring_aggregates"]), 1)
-        aggregate = next(r for r in value["checks"] if "input" in r)
-        group = spec["monitoring_aggregates"][0]
-        self.assertEqual(ast.literal_eval(group["sql_literal"]), aggregate["input"]["query"])
+        self.assertEqual(len(spec["monitoring_sql_inputs"]), 1)
+        sql_check = next(r for r in value["checks"] if "input" in r)
+        group = spec["monitoring_sql_inputs"][0]
+        self.assertEqual(ast.literal_eval(group["sql_literal"]), sql_check["input"]["query"])
         (rendered_rule,) = ast.literal_eval(group["rules_literal"])
         self.assertNotIn("query", rendered_rule["input"])
         rendered_rule["input"]["query"] = ast.literal_eval(group["sql_literal"])
-        self.assertEqual(rendered_rule, aggregate)
+        self.assertEqual(rendered_rule, sql_check)
         self.assertIn("Native DQX", spec["enforcement_overview"])
         self.assertIn("(SQL,", spec["enforcement_overview"])
         self.assertEqual(value, before)
@@ -137,7 +137,7 @@ class QualityGenerationTests(unittest.TestCase):
         before = copy.deepcopy(value)
         spec = notebook_quality(entity(value), "core.Example")
         self.assertEqual(spec, notebook_quality(entity(value), "core.Example"))
-        self.assertEqual(len(spec["monitoring_aggregates"]), 3)
+        self.assertEqual(len(spec["monitoring_sql_inputs"]), 3)
         import ast
 
         native = [native_check(rule) for rule in ast.literal_eval(spec["enforcement_rules_literal"])]
@@ -184,7 +184,7 @@ class QualityGenerationTests(unittest.TestCase):
     def test_fixture_null_semantics_are_explicit_in_the_model(self):
         checks = json.loads((ROOT / "tests/fixtures/quality/QualityProbe.json").read_text())["quality"]["checks"]
         for check in checks:
-            if check["id"] in ["amount_range", "updated_fresh", "row_count", "email_completeness"]:
+            if check["id"] in ["amount_range", "updated_fresh"]:
                 self.assertTrue(check["definition"]["expression"].startswith("COALESCE("))
                 self.assertEqual(
                     native_check(check)["check"]["arguments"]["expression"], check["definition"]["expression"]

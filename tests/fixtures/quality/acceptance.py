@@ -69,7 +69,11 @@ metrics = {r.check_id: r.asDict() for r in spark.table(f"{catalog}.quality.dqx_m
 assert metrics["email_completeness"]["status"] == "FAILED"
 assert metrics["email_completeness"]["measured_value"] == 0.5
 assert metrics["updated_fresh"]["status"] == "PASSED"
-assert metrics["row_count"]["measured_value"] == 2
+assert metrics["email_completeness"]["checked_rows"] == 2
+assert metrics["email_completeness"]["failed_rows"] == 1
+assert metrics["row_count"]["checked_rows"] == 1
+assert metrics["row_count"]["failed_rows"] == 0
+assert metrics["row_count"]["measured_value"] == 0.0
 # Replaying monitoring uses the same audit identity and must not duplicate metrics.
 dbutils.notebook.run(monitor, 180, params)
 assert spark.table(f"{catalog}.quality.dqx_metrics").count() == 6
@@ -140,11 +144,11 @@ expect_expression_failure(
     "NOT VALID SQL (",
     dict(params, job_run_id="technical-monitor"),
     expected_conditions=("PARSE_SYNTAX_ERROR",),
-    assignment="aggregate_rules",
+    assignment="sql_rules",
 )
 assert spark.table(f"{catalog}.quality.dqx_metrics").count() == metric_count
 assert spark.sql(f"DESCRIBE HISTORY {target}").first().version == version
-# Monitoring-only variants cover row checks, aggregates and both groups together.
+# Monitoring-only variants cover target input, custom SQL input and both together.
 monitoring_results = []
 for name, entity_id in [("QualityMonitorProbe", 9005), ("QualityRowsProbe", 9006), ("QualitySummaryProbe", 9007)]:
     other = notebook_configuration(notebooks / f"quality/MasterData/Customer/{name}")
@@ -225,7 +229,7 @@ dbutils.notebook.exit(
                 "audit-idempotence",
                 "all-invalid-overwrite",
                 "empty-input",
-                "empty-aggregate",
+                "empty-query-result-and-aggregate-row",
                 "technical-failure",
             ],
         }

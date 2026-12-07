@@ -50,8 +50,8 @@ def _rule_overview(rules: list[dict[str, Any]]) -> str:
             line += f". On violation: `{_runtime.violation_action(rule)}`."
         elif "input" in rule:
             mode = rule["input"].get("onEmpty", "evaluate")
-            behavior = "Report `NO_DATA`" if mode == "no_data" else "Evaluate the condition"
-            line += f". When no rows match: {behavior}."
+            behavior = "Report `NO_DATA`" if mode == "no_data" else "Run the check"
+            line += f". When the query returns no rows: {behavior}."
         if rule.get("description"):
             description = " ".join(rule["description"].split())
             description = re.sub(r"([\\`*_|\[\]~])", r"\\\1", escape(description, quote=False))
@@ -75,7 +75,7 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
         return None
     enforcement = [r for r in checks if r["execution"] == "enforcement"]
     rows = [r for r in checks if r["execution"] == "monitoring" and "input" not in r]
-    aggregate_rules_by_query: dict[str, list[dict[str, Any]]] = {}
+    sql_rules_by_query: dict[str, list[dict[str, Any]]] = {}
     for rule in checks:
         try:
             native_check(rule)
@@ -86,7 +86,7 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
             ) from error
         if "input" in rule:
             query = rule["input"]["query"]
-            aggregate_rules_by_query.setdefault(query, []).append(rule)
+            sql_rules_by_query.setdefault(query, []).append(rule)
     digest = hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     context = {"entityId": entity.id, "ruleSetHash": digest, "target": target}
     return {
@@ -102,7 +102,7 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
         "monitoring_rows": rows,
         "row_rules_literal": _python_literal(rows),
         "row_overview": _rule_overview(rows),
-        "monitoring_aggregates": [
+        "monitoring_sql_inputs": [
             {
                 "title": query_rules[0]["id"],
                 "overview": _rule_overview(query_rules),
@@ -110,9 +110,12 @@ def notebook_quality(entity: Any, target: str) -> dict[str, Any] | None:
                     {**rule, "input": {key: item for key, item in rule["input"].items() if key != "query"}}
                     for rule in query_rules
                 ]),
-                "sql_literal": sql_python_literal(query),
+                "sql_literal": (
+                    "(\n" + "\n".join(f"    {line!r}" for line in query.splitlines(keepends=True)) + "\n)"
+                    if "\n" in query else repr(query)
+                ),
             }
-            for query, query_rules in aggregate_rules_by_query.items()
+            for query, query_rules in sql_rules_by_query.items()
         ],
     }
 

@@ -1,14 +1,16 @@
 """Generate real quality notebooks and check their reviewable execution contracts."""
 
 import ast
+from contextlib import closing
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 import yaml
 
@@ -50,15 +52,18 @@ class QualityNotebookTests(unittest.TestCase):
             elif mode == "summary":
                 entity["quality"]["checks"] = checks[3:]
             elif mode == "grouped":
+                checks[3]["input"]["query"] = (
+                    "WITH permitted AS (SELECT 1 AS Id UNION ALL SELECT 2) "
+                    "SELECT t.Id AS customer_id, t.Email AS contact_email, p.Id AS permitted_id "
+                    "FROM {target} t LEFT JOIN permitted p ON t.Id = p.Id"
+                )
                 checks.append({
                     **checks[3],
                     "id": "native_completeness",
-                    "description": "Check the *measured* value.\nSee <completeness>.",
+                    "description": "Check the *joined* value.\nSee <permitted>.",
                     "severity": "info",
                     "definition": {"type": "native", "format": "json", "value": {
-                        "check": {"function": "is_not_less_than", "arguments": {
-                            "column": "measured_value", "limit": 0.9,
-                        }},
+                        "check": {"function": "is_not_null", "arguments": {"column": "permitted_id"}},
                     }},
                     "input": {**checks[3]["input"], "onEmpty": "evaluate"},
                 })
@@ -111,7 +116,7 @@ class QualityNotebookTests(unittest.TestCase):
         for phase in ("dml", "quality"):
             code = self.notebook(phase, "QualityFunctionProbe")
             tree = ast.parse(code)
-            rule_variables = {"quality_record_rules"} if phase == "dml" else {"row_rules", "aggregate_rules"}
+            rule_variables = {"quality_record_rules"} if phase == "dml" else {"row_rules", "sql_rules"}
             checks = [
                 ast.literal_eval(node.value)
                 for node in ast.walk(tree)
@@ -131,7 +136,7 @@ class QualityNotebookTests(unittest.TestCase):
             self.assertIn("quality_engine.apply_checks_by_metadata", code)
             self.assertIn("validate_row_preserving_checks", code)
             if phase == "quality":
-                self.assertIn("quality_runtime.evaluate_aggregate_monitoring", code)
+                self.assertIn("evaluate_monitoring(query_df, query_rules)", code)
             self.assertIn("is_unique" if phase == "dml" else "is_valid_email", code)
             check_notebook_markdown_cells(self.output)
         self.assertFalse(list(self.output.rglob("*quality*.yaml")))
@@ -244,10 +249,10 @@ class QualityNotebookTests(unittest.TestCase):
     def test_monitoring_contains_sql_dqx_statuses_and_no_framework_target_write(self):
         code = self.notebook("quality")
         for part in [
-            "COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0)",
+            "SELECT Email AS contact_email",
             "TIMESTAMPDIFF(MICROSECOND, MAX(Updated), CURRENT_TIMESTAMP)",
             "FROM {target}",
-            "quality_runtime.evaluate_aggregate_monitoring",
+            "evaluate_monitoring(query_df, query_rules)",
             'orderBy("check_id")',
             "display(monitoring_metric_df.select",
         ]:
@@ -256,10 +261,10 @@ class QualityNotebookTests(unittest.TestCase):
             self.assertNotIn(part, code)
 
     def test_only_configured_groups_are_rendered(self):
-        self.assertIn("monitoring_checked_df", self.notebook("quality", "QualityMonitorProbe"))
+        self.assertIn("spark.table(quality_target), row_rules", self.notebook("quality", "QualityMonitorProbe"))
         self.assertIn("monitoring_sql =", self.notebook("quality", "QualityMonitorProbe"))
         self.assertNotIn("monitoring_sql =", self.notebook("quality", "QualityRowsProbe"))
-        self.assertNotIn("apply_checks_by_metadata(monitoring_df,", self.notebook("quality", "QualitySummaryProbe"))
+        self.assertNotIn("spark.table(quality_target)", self.notebook("quality", "QualitySummaryProbe"))
         for name in ["QualityEnforceProbe", "QualityNoneProbe", "QualityDisabledProbe"]:
             self.assertFalse((self.output / f"notebooks/020-Core/quality/MasterData/Customer/{name}.py").exists())
         self.assertNotIn("quality_runtime", self.notebook("dml", "QualityNoneProbe"))
@@ -416,93 +421,91 @@ class QualityNotebookTests(unittest.TestCase):
             code = (root / "output/databricks/notebooks/020-Core/dml/MasterData/Customer/QualityProbe.py").read_text()
             self.assertIn(repr(expression), code)
 
-    def test_shared_aggregate_query_renders_once_and_checks_use_same_detached_values(self):
+    def test_custom_sql_checks_share_join_result_and_count_checked_rows(self):
         import QualityFramework as quality
 
         code = self.notebook("quality", "QualityGroupedProbe")
-        aggregate_cells = [
-            cell for cell in code.split("# COMMAND ----------") if "monitoring_sql =" in cell
-        ]
-        self.assertEqual(len(aggregate_cells), 3)
-        self.assertIn("## Aggregate measurement for email_completeness", code)
-        self.assertIn(r"Check the \*measured\* value. See &lt;completeness&gt;.", code)
-        self.assertIn("When no rows match: Report `NO_DATA`.", code)
-        self.assertIn("When no rows match: Evaluate the condition.", code)
-        cell = aggregate_cells[0]
-        self.assertIn("COUNT(Email)", cell)
-        self.assertIn("native_completeness", cell)
-        tree = ast.parse(code)
-        config = next(
-            ast.literal_eval(node.value)
-            for node in tree.body
-            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "quality_rules"
-        )
-        self.assertEqual(set(config), {"entityId", "ruleSetHash", "target", "checkCount"})
-        self.assertEqual(code.count("COUNT(Email)"), 1)
-        original = json.loads((self.root / "model/020-Core/MasterData/Customer/QualityGroupedProbe.json").read_text())
-        rules = {rule["id"]: rule for rule in original["quality"]["checks"]}
+        cells = code.split("# COMMAND ----------")
+        evaluator = next(cell for cell in cells if "def evaluate_monitoring(" in cell)
+        query_cells = [cell for cell in cells if "monitoring_sql =" in cell]
+        self.assertEqual(len(query_cells), 3)
+        self.assertIn("## Custom SQL input for email_completeness", code)
+        self.assertIn(r"Check the \*joined\* value. See &lt;permitted&gt;.", code)
+        self.assertIn("When the query returns no rows: Report `NO_DATA`.", code)
+        self.assertEqual(code.count("LEFT JOIN permitted"), 1)
+        self.assertEqual(code.count("apply_checks_by_metadata("), 1)
+        self.assertNotIn("validate_aggregate_result", code)
+        model = self.root / "model/020-Core/MasterData/Customer/QualityGroupedProbe.json"
+        rules = {rule["id"]: rule for rule in json.loads(model.read_text())["quality"]["checks"]}
 
-        for count, evaluated, statuses in [
-            (1, ["email_completeness", "native_completeness"], ["PASSED", "FAILED"]),
-            (0, ["native_completeness"], ["NO_DATA", "FAILED"]),
-        ]:
-            with self.subTest(count=count):
-                events = []
-                checked = []
-                measurement = {"checked_rows": count, "measured_value": 1 if count else None}
-
-                def take(limit):
-                    self.assertEqual(limit, 2)
-                    events.append("collect")
-                    return [measurement]
-
-                original = SimpleNamespace(schema="aggregate-schema", take=take)
+        for data in ([(1, "a@example.test"), (2, None), (3, "c@example.test")], []):
+            with self.subTest(data=data), closing(sqlite3.connect(":memory:")) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("CREATE TABLE fixture_target (Id INTEGER, Email TEXT)")
+                db.executemany("INSERT INTO fixture_target VALUES (?, ?)", data)
+                spark = MagicMock()
+                frames = []
 
                 def sql(query, args):
-                    self.assertIn("COUNT(Email)", query)
                     self.assertIn("FROM IDENTIFIER(:dm8_target)", query)
-                    self.assertEqual(args, {"dm8_target": "test_target"})
-                    events.append("query")
-                    return original
+                    self.assertEqual(args, {"dm8_target": "fixture_target"})
+                    cursor = db.execute(query.replace("IDENTIFIER(:dm8_target)", args["dm8_target"]))
+                    frame = MagicMock()
+                    frame.rows = cursor.fetchall()
+                    frame.schema = [SimpleNamespace(name=c[0]) for c in cursor.description]
+                    frame.isEmpty.return_value = not frame.rows
+                    frames.append(frame)
+                    return frame
 
-                def detached(rows, schema):
-                    self.assertEqual(schema, original.schema)
-                    self.assertEqual(rows, [measurement])
-                    events.append("detach")
-                    return SimpleNamespace(rows=rows)
+                def apply_checks(frame, checks):
+                    self.assertIs(frame, frames[-1])
+                    counts = {"total_rows": len(frame.rows), "skipped_rows": 0}
+                    for i, check in enumerate(checks):
+                        definition = check["check"]
+                        if definition["function"] == "is_not_null":
+                            failed = sum(row[definition["arguments"]["column"]] is None for row in frame.rows)
+                        else:
+                            expression = definition["arguments"]["expression"]
+                            if expression == "customer_count >= 1":
+                                failed = sum(row["customer_count"] < 1 for row in frame.rows)
+                            else:
+                                self.assertEqual(expression, "contact_email IS NOT NULL")
+                                failed = sum(row["contact_email"] is None for row in frame.rows)
+                        counts[f"failed_{i}"] = failed
+                    checked = MagicMock()
+                    checked.agg.return_value.first.return_value.asDict.return_value = counts
+                    return checked
 
-                def native(df, checks):
-                    self.assertIsNot(df, original)
-                    self.assertEqual(df.rows, [measurement])
-                    self.assertEqual(len(checks), 1)
-                    name = checks[0]["name"]
-                    checked.append(name)
-                    failures = [{"skipped": False}] if name == "native_completeness" else []
-                    return SimpleNamespace(take=lambda limit: [{"_errors": [], "_warnings": failures}])
-
-                spark = SimpleNamespace(sql=sql, createDataFrame=detached)
-                metrics = []
+                spark.sql.side_effect = sql
+                engine = SimpleNamespace(apply_checks_by_metadata=MagicMock(side_effect=apply_checks))
+                functions = MagicMock()
+                functions.size.return_value = 0
                 namespace = {
-                    "quality_query_args": {"dm8_target": "test_target"},
-                    "quality_context": quality.context(spark, "test_target", config),
-                    "monitoring_metrics": metrics,
-                    "quality_engine": SimpleNamespace(apply_checks_by_metadata=native),
+                    "F": functions,
+                    "spark": spark,
+                    "quality_query_args": {"dm8_target": "fixture_target"},
+                    "quality_context": quality.context(spark, "test_target", {"entityId": 9019, "ruleSetHash": "test"}),
+                    "quality_engine": engine,
                     "quality_runtime": quality,
                 }
-                with (
-                    patch.object(quality, "validate_aggregate_result", side_effect=lambda schema, rows: rows[0]),
-                    patch.object(quality, "validate_row_preserving_checks"),
-                ):
-                    exec(compile(cell, "aggregate", "exec"), namespace)
-                self.assertEqual(events, ["query", "collect", "detach"])
-                self.assertEqual(checked, evaluated)
-                self.assertEqual(
-                    [(item["check_id"], item["status"]) for item in metrics],
-                    list(zip(["email_completeness", "native_completeness"], statuses)),
-                )
-                for item in metrics:
-                    self.assertEqual(item["checked_rows"], count)
-                    self.assertEqual(item["measured_value"], measurement["measured_value"])
-                    self.assertIsNone(item["failed_rows"])
-                    self.assertEqual(json.loads(item["parameters"]), rules[item["check_id"]])
+                with patch.object(quality, "validate_row_preserving_checks"):
+                    exec(compile(evaluator, "monitoring_evaluator", "exec"), namespace)
+                    exec(compile(query_cells[0], "monitoring_join", "exec"), namespace)
+                    names = [check["name"] for check in engine.apply_checks_by_metadata.call_args.args[1]]
+                    self.assertEqual(names, ["email_completeness", "native_completeness"] if data else ["native_completeness"])
+                    exec(compile(query_cells[2], "monitoring_count", "exec"), namespace)
+                self.assertEqual(spark.sql.call_count, 2)
+                frames[0].persist.assert_called_once()
+                frames[0].unpersist.assert_called_once()
+                for frame in frames:
+                    frame.collect.assert_not_called()
+                metrics = {m["check_id"]: m for m in namespace["monitoring_metrics"]}
+                for key in ["email_completeness", "native_completeness"]:
+                    self.assertEqual(metrics[key]["checked_rows"], len(data))
+                    self.assertEqual(metrics[key]["failed_rows"], 1 if data else 0)
+                    self.assertEqual(metrics[key]["measured_value"], 1 / 3 if data else None)
+                    self.assertEqual(metrics[key]["status"], "FAILED" if data else "NO_DATA")
+                    self.assertEqual(json.loads(metrics[key]["parameters"]), rules[key])
+                self.assertEqual(metrics["row_count"]["checked_rows"], 1)
+                self.assertEqual(metrics["row_count"]["failed_rows"], 0 if data else 1)
+                self.assertEqual(metrics["row_count"]["status"], "PASSED" if data else "FAILED")

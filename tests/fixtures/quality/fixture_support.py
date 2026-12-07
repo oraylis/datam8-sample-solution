@@ -129,7 +129,7 @@ def expect_expression_failure(
         if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == assignment for t in n.targets)
     )
     checks = ast.literal_eval(node.value)
-    if assignment in ("aggregate_rules", "quality_record_rules"):
+    if assignment in ("sql_rules", "quality_record_rules"):
         checks[0]["definition"]["expression"] = expression
         check_id = checks[0]["id"]
     else:

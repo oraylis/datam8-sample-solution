@@ -742,7 +742,7 @@ def _get_jobs_plan(model: Model, cache: Cache) -> dict[str, Any]:
                     raise ValueError("Quality-enabled jobs require classic compute")
                 has_enforcement = bool(spec["enforcement"])
                 task["quality"] = has_enforcement
-                if spec["monitoring_rows"] or spec["monitoring_aggregates"]:
+                if spec["monitoring_rows"] or spec["monitoring_sql_inputs"]:
                     path = Path(task["notebook_path"])
                     parts = list(path.parts)
                     parts[1] = "quality"
@@ -933,7 +933,7 @@ def generate_quality_notebooks(model: Model, cache: Cache) -> Sequence[IPayload]
         spec = _get_quality_specs(model, cache).get(wrapper.entity.id)
         if zone is None or zone.name not in MODELLED_ZONES or not spec:
             continue
-        if not spec["monitoring_rows"] and not spec["monitoring_aggregates"]:
+        if not spec["monitoring_rows"] and not spec["monitoring_sql_inputs"]:
             continue
         payloads.append(
             BasePayload(

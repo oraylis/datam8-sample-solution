@@ -103,11 +103,11 @@
         "severity": "warning",
         "definition": {
           "type": "sql",
-          "expression": "COALESCE(measured_value >= 0.95, FALSE)"
+          "expression": "contact_email IS NOT NULL"
         },
         "input": {
           "type": "sql",
-          "query": "SELECT COUNT(*) AS checked_rows, COUNT(Email) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target}",
+          "query": "SELECT Email AS contact_email FROM {target}",
           "onEmpty": "no_data"
         }
       },
@@ -116,11 +116,11 @@
         "execution": "monitoring",
         "definition": {
           "type": "sql",
-          "expression": "COALESCE(measured_value BETWEEN 0 AND 300, FALSE)"
+          "expression": "COALESCE(freshness_seconds BETWEEN 0 AND 300, FALSE)"
         },
         "input": {
           "type": "sql",
-          "query": "SELECT COUNT(*) AS checked_rows, TIMESTAMPDIFF(MICROSECOND, MAX(Updated), CURRENT_TIMESTAMP) / 1000000.0 AS measured_value FROM {target}"
+          "query": "SELECT TIMESTAMPDIFF(MICROSECOND, MAX(Updated), CURRENT_TIMESTAMP) / 1000000.0 AS freshness_seconds FROM {target}"
         }
       },
       {
@@ -128,11 +128,11 @@
         "execution": "monitoring",
         "definition": {
           "type": "sql",
-          "expression": "COALESCE(measured_value >= 1, FALSE)"
+          "expression": "customer_count >= 1"
         },
         "input": {
           "type": "sql",
-          "query": "SELECT COUNT(*) AS checked_rows, COUNT(*) AS measured_value FROM {target}"
+          "query": "SELECT COUNT(*) AS customer_count FROM {target}"
         }
       }
     ]

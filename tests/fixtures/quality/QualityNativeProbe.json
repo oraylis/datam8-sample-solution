@@ -118,11 +118,11 @@
         "execution": "monitoring",
         "definition": {
           "type": "sql",
-          "expression": "COALESCE(measured_value = 0, FALSE)"
+          "expression": "customer_id IS NULL OR permitted_id IS NOT NULL"
         },
         "input": {
           "type": "sql",
-          "query": "SELECT COUNT(*) AS checked_rows, SUM(CASE WHEN t.Id IS NOT NULL AND r.Id IS NULL THEN 1 ELSE 0 END) * 1.0 / NULLIF(COUNT(*), 0) AS measured_value FROM {target} t LEFT JOIN (SELECT Id FROM VALUES (1), (2) AS permitted(Id)) r ON t.Id = r.Id",
+          "query": "SELECT t.Id AS customer_id, r.Id AS permitted_id FROM {target} t LEFT JOIN (SELECT Id FROM VALUES (1), (2) AS permitted(Id)) r ON t.Id = r.Id",
           "onEmpty": "no_data"
         }
       }

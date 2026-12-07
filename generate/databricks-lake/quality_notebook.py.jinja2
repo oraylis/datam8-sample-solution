@@ -1,7 +1,7 @@
 # Databricks notebook source
 # MAGIC %md
 # MAGIC # Quality monitoring for {{ data.entity_name }}
-# MAGIC Evaluate the written target and record a result per check. A rule violation is recorded as `FAILED`.
+# MAGIC Evaluate checks on the target table or on the rows returned by custom SQL. A violation is recorded as `FAILED`.
 # MAGIC Execution errors such as invalid SQL fail the task.
 
 # COMMAND ----------
@@ -47,23 +47,49 @@ if quality_upstream_task and quality_upstream_result != "success":
 {% set quality_mode = 'monitoring' %}
 {% include '_quality_init.py.jinja2' %}
 # MAGIC %md
-# MAGIC ## Prepare the target
-# MAGIC Check that the target schema leaves DQX's result columns available.
-{% if data.quality.monitoring_aggregates %}
-# MAGIC Aggregate queries can refer to this table as `{target}`. The runtime binds it to the selected catalog.
-{% endif %}
+# MAGIC ## Evaluate monitoring checks
+# MAGIC Apply DQX to each group's input and count the input rows and violations per check.
+# MAGIC The failure rate in `measured_value` is the share of checked rows that violated the rule.
 
 # COMMAND ----------
 
-monitoring_df = spark.table(quality_target)
-quality_runtime.validate_target_columns(monitoring_df.schema)
+def evaluate_monitoring(input_df, rules):
+    quality_runtime.validate_target_columns(input_df.schema)
+    skip_on_empty = [rule for rule in rules if rule.get("input", {}).get("onEmpty") == "no_data"]
+    if skip_on_empty:
+        # Share the SQL result between the empty check and the DQX evaluation.
+        input_df.persist()
+
+    metrics = []
+    try:
+        quality_record_rules = rules
+        if skip_on_empty and input_df.isEmpty():
+            quality_record_rules = [rule for rule in rules if rule not in skip_on_empty]
+            metrics.extend(
+                quality_runtime.metric(rule, quality_context, "monitoring", 0, 0, None, "NO_DATA")
+                for rule in skip_on_empty
+            )
+        if quality_record_rules:
+            checks = [quality_runtime.native_check(rule) for rule in quality_record_rules]
+            quality_runtime.validate_row_preserving_checks(checks)
+            checked_df = quality_engine.apply_checks_by_metadata(input_df, checks)
+{% set quality_record_df = 'checked_df' %}
+{% set quality_metrics = 'metrics' %}
+{% set quality_execution = 'monitoring' %}
+{% filter indent(12, true) %}{% include '_quality_records.py.jinja2' %}{% endfilter %}
+    finally:
+        if skip_on_empty:
+            input_df.unpersist()
+    return metrics
+
+
 monitoring_metrics = []
 {% if data.quality.monitoring_rows %}
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Row checks
-# MAGIC Apply these rules to every row in the target. For each check, record how many rows failed.
+# MAGIC ## Target table input
+# MAGIC Apply these checks to the rows in the written target table.
 # MAGIC
 {{ data.quality.row_overview | safe }}
 
@@ -71,43 +97,31 @@ monitoring_metrics = []
 
 row_rules = {{ data.quality.row_rules_literal | safe }}
 
-row_checks = [quality_runtime.native_check(rule) for rule in row_rules]
-quality_record_rules = row_rules
-quality_runtime.validate_row_preserving_checks(row_checks)
-monitoring_checked_df = quality_engine.apply_checks_by_metadata(monitoring_df, row_checks)
-{% set quality_record_df = 'monitoring_checked_df' %}
-{% set quality_metrics = 'monitoring_metrics' %}
-{% set quality_execution = 'monitoring' %}
-{% include '_quality_records.py.jinja2' %}
-for result in monitoring_metrics:
-    print(
-        f"{result['check_id']}: {result['status']} "
-        f"(checked_rows={result['checked_rows']}, failed_rows={result['failed_rows']})"
-    )
+monitoring_metrics.extend(evaluate_monitoring(spark.table(quality_target), row_rules))
 {% endif %}
-{% for aggregate in data.quality.monitoring_aggregates %}
+{% for sql_input in data.quality.monitoring_sql_inputs %}
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Aggregate measurement for {{ aggregate.title }}
-# MAGIC Run the query once to obtain `checked_rows` and `measured_value`. Each check below evaluates that result.
+# MAGIC ## Custom SQL input for {{ sql_input.title }}
+# MAGIC The checks below share the rows returned by this query. Use `{target}` to refer to the current target table.
 # MAGIC
-{{ aggregate.overview | safe }}
+{{ sql_input.overview | safe }}
 
 # COMMAND ----------
 
-monitoring_sql = {{ aggregate.sql_literal | safe }}
-aggregate_rules = {{ aggregate.rules_literal | safe }}
+monitoring_sql = {{ sql_input.sql_literal | safe }}
+sql_rules = {{ sql_input.rules_literal | safe }}
 
-query_metrics = quality_runtime.evaluate_aggregate_monitoring(
-    monitoring_sql, quality_query_args, aggregate_rules, quality_context, quality_engine,
-)
-monitoring_metrics.extend(query_metrics)
-
-measurement = query_metrics[0]
-print(f"checked_rows={measurement['checked_rows']}, measured_value={measurement['measured_value']}")
-for result in query_metrics:
-    print(f"{result['check_id']}: {result['status']} (severity={result['severity']})")
+try:
+    query_df = spark.sql(quality_runtime.bind_monitoring_sql(monitoring_sql), args=quality_query_args)
+    # Store the authored SQL in each check's audit parameters.
+    query_rules = [{**rule, "input": {**rule["input"], "query": monitoring_sql}} for rule in sql_rules]
+    monitoring_metrics.extend(evaluate_monitoring(query_df, query_rules))
+except Exception as error:
+    check_ids = ", ".join(rule["id"] for rule in sql_rules)
+    error.add_note(f"Custom SQL input for [{check_ids}]")
+    raise
 {% endfor %}
 # COMMAND ----------
 

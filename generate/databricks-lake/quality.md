@@ -54,41 +54,45 @@ For example, the native check above generates:
 
 The [mixed fixture](../../tests/fixtures/quality/QualityFunctionProbe.json)
 includes checks over committed target rows and a native check over the
-materialized aggregate result.
+rows returned by a custom SQL query.
 
-## Monitoring bindings and result contract
+## Monitoring with Custom SQL Input
 
-Monitoring SQL is unchanged except for `{target}` outside quoted values and
-comments. The adapter binds the target through Databricks
-`IDENTIFIER(:dm8_target)` with a quoted table name. Cross-table queries supply
-their own executable relation and their deployment must establish load order
-and freshness across environments.
+Without `input`, the checks use the complete committed target table. With
+`input.query`, the SQL result is the DataFrame passed to DQX. The rules use the
+column names returned by the query. A query may project, filter, join or group
+data and return any number of rows.
 
-Without `input`, row monitoring evaluates the complete committed target. Empty input
-reports NO_DATA. An aggregate query must return exactly one row and exactly:
+For example, this query returns one row per tenant. A SQL rule can check
+`missing_emails = 0` on each returned row.
 
-- `checked_rows`: a nonnegative, non-NULL integer fitting BIGINT.
-- `measured_value`: a finite numeric value or NULL.
+```sql
+SELECT Tenant, COUNT(*) - COUNT(Email) AS missing_emails
+FROM {target}
+GROUP BY Tenant
+```
 
-The notebook groups aggregate checks on the same entity by exact query text.
-Each section shows the model SQL, the rules that share its measurement, and each
-rule's status. Rule descriptions from the model appear alongside the relevant
-checks. The runtime binds `{target}` before executing the SQL and includes the
-original model query in each check's audit parameters. It collects at most two result rows in one SQL
-action per group, validates the result and recreates a DataFrame from exactly
-those values for DQX.
-The DQX action cannot re-execute the original query: measured value and status
-share the same result even for mutable sources or volatile SQL functions. The
-technical helper validates the collected shape, types and values, not SQL.
-`input.onEmpty: no_data` reports NO_DATA when `checked_rows = 0` and skips the DQX
-condition after result validation; `evaluate` executes the condition. Aggregate
-`failed_rows` stays NULL. Monitoring violations become results; observable
-technical errors or DQX skips fail the task.
+The runtime binds `{target}` outside quoted values and comments through
+Databricks `IDENTIFIER(:dm8_target)` with a quoted table name. Other tables
+appear in SQL under their actual names. Cross-table queries require load order
+and freshness to be established by the deployment. Within an entity, checks
+with exactly the same SQL share one query and its result DataFrame. The
+original SQL is kept in each check's audit parameters.
 
-The [basic fixture](../../tests/fixtures/quality/QualityProbe.json) expresses
-completeness, freshness and row count in SQL. The
-[window fixture](../../tests/fixtures/quality/QualityNativeProbe.json)
-uses inline permitted values for a self-contained aggregate check.
+- `checked_rows` counts the rows in the input DataFrame.
+- `failed_rows` counts input rows that violated the check.
+- `measured_value` stores the failure rate, `failed_rows / checked_rows`, or
+  NULL for empty input. The existing column also retains historical values
+  written by earlier versions. An aggregate value returned by the query is
+  available to the rule as a normal input column.
+- When the query returns zero rows, `onEmpty: no_data` skips DQX for that check.
+  `evaluate` still calls DQX. Both report `NO_DATA` with counts of zero in the
+  absence of a technical error. A scalar `COUNT(*)` returns one result row
+  even if its source is empty, so its value is checked normally.
+
+The fixtures cover [projections and scalar aggregates](../../tests/fixtures/quality/QualityProbe.json),
+[a join](../../tests/fixtures/quality/QualityNativeProbe.json) and
+[a native rule over a query result](../../tests/fixtures/quality/QualityFunctionProbe.json).
 
 ## Enforcement, audit and jobs
 
@@ -106,8 +110,7 @@ row-preservation guarantee: row rules qualify directly; dataset rules must carry
 DQX's `row_preserving` marker. DQX 0.17.2 marks `is_unique` accordingly. Unmarked
 dataset functions (for example `compare_datasets`) fail technically before
 quarantine, target or metrics writes. No DataM8 function allowlist is used. The
-same boundary protects row-monitoring counts and single-row aggregate results.
-An aggregate DQX result must still contain exactly one row. This relies on DQX's
+same boundary protects monitoring counts on either input. It relies on DQX's
 contract; custom functions that falsely claim row preservation are unsupported.
 
 Without an override, errors route to quarantine and warnings and info stay in
@@ -142,11 +145,10 @@ SQL validity is determined by Databricks/DQX during execution. Generation can
 succeed with invalid SQL. The framework rejects skipped checks when DQX exposes
 skip results; on empty input certain invalid rules may not produce any error or
 skip rows and cannot reliably be detected. NO_DATA is not proof of rule validity.
-An aggregate `no_data` condition is intentionally not executed.
+A check set to `no_data` is skipped when its SQL query returns zero rows.
 
 Monitoring SQL is **not guaranteed read-only**. Arbitrary model SQL executes with
-the task principal's permissions, and side effects can occur before result-shape
-validation fails. Use only trusted model configurations. Parameterized table
+the task principal's permissions, and side effects can occur before any quality check runs. Use only trusted model configurations. Parameterized table
 bindings protect those names; they do not sandbox the surrounding SQL.
 Operators must constrain Unity Catalog and compute permissions: monitor principals
 need SELECT on targets/references and metric-write permissions, not target/reference
@@ -169,7 +171,7 @@ cleanup. Negative acceptance probes require a specific Spark SQL condition or th
 invalid-expression skip of the exact rule. A per-copy nonce prevents accepting an
 unrelated result. Target, quarantine and metric table IDs/Delta versions must be
 unchanged; infrastructure, import and permission errors fail the test. The
-[aggregate snapshot test](../../tests/fixtures/quality/aggregate_snapshot_acceptance.py)
+[custom SQL input snapshot test](../../tests/fixtures/quality/sql_input_snapshot_acceptance.py)
 executes the generated cell with an instrumented source and requires one source
 evaluation.
 

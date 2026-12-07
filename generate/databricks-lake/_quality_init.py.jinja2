@@ -26,7 +26,7 @@ quality_context = quality_runtime.context(
     spark, quality_target, quality_rules, job_run_id, dbutils.widgets.get("quality_attempt_id")
 )
 quality_engine = DQEngineCore(WorkspaceClient(), spark)
-{% if quality_mode == 'monitoring' and data.quality.monitoring_aggregates %}
+{% if quality_mode == 'monitoring' and data.quality.monitoring_sql_inputs %}
 quality_query_args = {
     "dm8_target": ".".join(quality_runtime.quote(part) for part in quality_target.split(".")),
 }
