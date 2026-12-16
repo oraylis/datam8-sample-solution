@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -159,17 +159,21 @@ class MetadataResolver:
         self.solution_root = config.solution_folder_path
         self.model_root = self.solution_root / model.solution.modelPath
 
-    @lru_cache
+    @cached_property
+    def _model_entities_by_id(self) -> dict[int, tuple[Any, Any]]:
+        # Payload generation reads a fixed model snapshot. Lazily index it only
+        # for builders that resolve numeric model references.
+        entities: dict[int, tuple[Any, Any]] = {}
+        for locator, wrapper in self.model.modelEntities.items():
+            entity = wrapper.entity
+            entity_id = getattr(entity, "id", None)
+            if entity_id is not None:
+                entities.setdefault(entity_id, (locator, entity))
+        return entities
+
     def _model_entity_by_id(self, entity_id: int) -> tuple[Any, Any] | None:
-        """Resolve a model entity by id from the loaded model index."""
-        return next(
-            (
-                (locator, wrapper.entity)
-                for locator, wrapper in self.model.modelEntities.items()
-                if getattr(wrapper.entity, "id", None) == entity_id
-            ),
-            None,
-        )
+        """Resolve a numeric entity reference within this generation snapshot."""
+        return self._model_entities_by_id.get(entity_id)
 
     @lru_cache
     def _folder_wrapper(self, folder_tuple: tuple[str, ...]) -> Any | None:

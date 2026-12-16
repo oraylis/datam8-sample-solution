@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -575,22 +577,21 @@ class JobsPlanner:
                     adjacency[dep].add(entity.entity_id)
                     indegree[entity.entity_id] += 1
 
-        ready = [entity_map[eid] for eid, degree in indegree.items() if degree == 0]
-        ready.sort(key=lambda entity: (entity.zone_name, entity.display_name.lower()))
+        sort_keys = {eid: (entity.zone_name, entity.display_name.lower()) for eid, entity in entity_map.items()}
+        # The previous stable sort kept equally ranked entities in ready-queue
+        # insertion order. Use an increasing ticket, not the entity ID, for ties.
+        ticket = count()
+        ready = [(sort_keys[eid], next(ticket), eid) for eid, degree in indegree.items() if degree == 0]
+        heapq.heapify(ready)
 
         ordered: list[EntityJobInfo] = []
         while ready:
-            current = ready.pop(0)
-            ordered.append(current)
-            neighbours = sorted(
-                adjacency[current.entity_id],
-                key=lambda eid: (entity_map[eid].zone_name, entity_map[eid].display_name.lower()),
-            )
-            for neighbour in neighbours:
+            _, _, current_id = heapq.heappop(ready)
+            ordered.append(entity_map[current_id])
+            for neighbour in sorted(adjacency[current_id], key=sort_keys.__getitem__):
                 indegree[neighbour] -= 1
                 if indegree[neighbour] == 0:
-                    ready.append(entity_map[neighbour])
-                    ready.sort(key=lambda item: (item.zone_name, item.display_name.lower()))
+                    heapq.heappush(ready, (sort_keys[neighbour], next(ticket), neighbour))
 
         if len(ordered) != len(entities):
             raise ValueError("Cycle in modeled load dependencies")
