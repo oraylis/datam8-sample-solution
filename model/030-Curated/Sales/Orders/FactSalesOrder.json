@@ -71,25 +71,12 @@
       "function": {
         "source": "FactSalesOrder/FactSalesOrder.py"
       }
-    },
-    {
-      "stepNo": 2,
-      "kind": "builtin",
-      "name": "lookup_dimensions"
     }
   ],
   "relationships": [
     {
       "targetLocation": 3000,
       "attributes": [
-        {
-          "sourceName": "CustomerID",
-          "targetName": "CustomerID"
-        },
-        {
-          "sourceName": "SourceSystem",
-          "targetName": "SourceSystem"
-        },
         {
           "sourceName": "CustomerSID",
           "targetName": "CustomerSID"

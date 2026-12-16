@@ -56,6 +56,13 @@ artifacts and Customer table-definition/load notebooks. Modeled downstream Core
 and Curated entities extend that chain with their own notebooks. Changing the
 model or shared templates lets you regenerate the affected platform artifacts.
 
+`FactSalesOrder` is a current-customer snapshot. Its business function resolves
+the current AdventureWorks customer and groups by `CustomerSID` and `ShipDateID`.
+This assumes at most one current row per customer and source, as expected for
+an SCD2 dimension. Orders without a current customer use the unknown key `-1`. Do not add a second
+business-key lookup across dimension history; a historical fact would instead
+need an as-of join against the appropriate validity interval.
+
 ## Jobs and orchestration
 
 The target generates Databricks job definitions for both initial table setup and
